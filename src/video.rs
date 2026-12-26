@@ -1,6 +1,6 @@
 //! GPU presentation of the planar I420 frames libVLC hands us.
 //!
-//! This is only used by the no-HWND fallback path (`TWITCHY_NO_HWND` or when
+//! This is only used by the no-HWND fallback path (`LURKR_NO_HWND` or when
 //! the native child window cannot be created). Each I420 plane is uploaded
 //! as-is into its own single-channel texture and converted YUV -> RGB in a
 //! fragment shader, so the CPU never expands frames to RGBA.
@@ -102,7 +102,7 @@ pub struct VideoRenderer {
 
 fn plane_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Texture {
     device.create_texture(&wgpu::TextureDescriptor {
-        label: Some("twitchy-video-plane"),
+        label: Some("lurkr-video-plane"),
         size: wgpu::Extent3d {
             width,
             height,
@@ -120,7 +120,7 @@ fn plane_texture(device: &wgpu::Device, width: u32, height: u32) -> wgpu::Textur
 impl VideoRenderer {
     pub fn new(device: &wgpu::Device, target_format: wgpu::TextureFormat) -> Self {
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("twitchy-video-shader"),
+            label: Some("lurkr-video-shader"),
             source: wgpu::ShaderSource::Wgsl(SHADER.into()),
         });
 
@@ -135,7 +135,7 @@ impl VideoRenderer {
             count: None,
         };
         let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("twitchy-video-layout"),
+            label: Some("lurkr-video-layout"),
             entries: &[
                 texture_entry(0),
                 texture_entry(1),
@@ -154,7 +154,7 @@ impl VideoRenderer {
         });
 
         let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("twitchy-video-pipeline-layout"),
+            label: Some("lurkr-video-pipeline-layout"),
             bind_group_layouts: &[Some(&bind_group_layout)],
             immediate_size: 0,
         });
@@ -166,7 +166,7 @@ impl VideoRenderer {
         };
 
         let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("twitchy-video-pipeline"),
+            label: Some("lurkr-video-pipeline"),
             layout: Some(&pipeline_layout),
             vertex: wgpu::VertexState {
                 module: &shader,
@@ -195,7 +195,7 @@ impl VideoRenderer {
         });
 
         let uniform = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("twitchy-video-uniform"),
+            label: Some("lurkr-video-uniform"),
             size: 16,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
@@ -239,7 +239,7 @@ impl VideoRenderer {
         let u_view = u.create_view(&wgpu::TextureViewDescriptor::default());
         let v_view = v.create_view(&wgpu::TextureViewDescriptor::default());
         device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("twitchy-video-bind-group"),
+            label: Some("lurkr-video-bind-group"),
             layout,
             entries: &[
                 wgpu::BindGroupEntry {

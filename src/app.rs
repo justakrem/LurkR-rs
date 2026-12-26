@@ -1,8 +1,9 @@
-//! TWITCHY application shell: routes, directory/category caches, playback
+//! LURKR application shell: routes, directory/category caches, playback
 //! wiring, topbar, quality popup, toasts and everything that is not a watch
 //! panel (those live in `app/watch.rs` and `app/stage.rs`).
 
 mod settings;
+mod sidebar;
 mod stage;
 mod watch;
 
@@ -35,7 +36,7 @@ const DIRECTORY_CHANNELS: usize = 24;
 const DIRECTORY_CATEGORIES: usize = 12;
 const DIRECTORY_REFRESH: Duration = Duration::from_secs(60);
 const INFO_REFRESH: Duration = Duration::from_secs(60);
-const HOME_TITLE: &str = "TWITCHY // NATIVE";
+const HOME_TITLE: &str = "LURKR // NATIVE";
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
 /// Reads this process's CPU time and working set with cheap OS calls.
@@ -253,7 +254,7 @@ struct Watch {
     req_open_category: Option<OpenCategory>,
 }
 
-pub struct TwitchyApp {
+pub struct LurkrApp {
     ctx: egui::Context,
     render: Option<RenderState>,
     video_surface: Option<crate::win_surface::VideoSurface>,
@@ -275,6 +276,9 @@ pub struct TwitchyApp {
     default_quality: String,
     default_muted: bool,
     auto_refresh: bool,
+    sidebar_open: bool,
+    sidebar_next_refresh: Option<Instant>,
+    favorites: Vec<String>,
     images: ImageCache,
     stats: StatsSampler,
     cpu: f32,
@@ -420,14 +424,14 @@ fn tooltip_title(response: Response, text: impl Into<String>) -> Response {
 // Construction & directory/category caches
 // ---------------------------------------------------------------------------
 
-impl TwitchyApp {
+impl LurkrApp {
     pub fn new(cc: &CreationContext<'_>) -> Self {
         theme::apply(&cc.egui_ctx);
 
         // QA-only hook: force the logical UI scale (e.g. `1.0`) so the 100%
         // scaling pass can be captured on a 125% desktop without touching
         // Windows display settings.
-        if let Ok(raw) = std::env::var("TWITCHY_UI_SCALE")
+        if let Ok(raw) = std::env::var("LURKR_UI_SCALE")
             && let Ok(scale) = raw.trim().parse::<f32>()
             && scale.is_finite()
             && (0.5..=3.0).contains(&scale)
@@ -447,7 +451,7 @@ impl TwitchyApp {
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
 
-        if std::env::var_os("TWITCHY_DEBUG_STATS").is_some()
+        if std::env::var_os("LURKR_DEBUG_STATS").is_some()
             && let Some(render_state) = &cc.wgpu_render_state
         {
             let info = render_state.adapter.get_info();
@@ -475,7 +479,7 @@ impl TwitchyApp {
         let chat_hub = ChatHub::new(async_http.clone());
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
-            .thread_name("twitchy-async")
+            .thread_name("lurkr-async")
             .enable_all()
             .build()
             .ok();
@@ -484,7 +488,7 @@ impl TwitchyApp {
         let (category_tx, category_rx) = unbounded();
         // Chat can be switched off completely (no IRC connection, no layout,
         // no painting) to leave every core free for video decoding.
-        let chat_enabled = std::env::var("TWITCHY_CHAT")
+        let chat_enabled = std::env::var("LURKR_CHAT")
             .map(|value| {
                 !matches!(
                     value.trim().to_ascii_lowercase().as_str(),
@@ -497,7 +501,7 @@ impl TwitchyApp {
         let parent_hwnd = crate::win_surface::extract_hwnd(cc)
             .map(|hwnd| hwnd as usize)
             .unwrap_or(0);
-        let video_surface = if parent_hwnd != 0 && std::env::var_os("TWITCHY_NO_HWND").is_none() {
+        let video_surface = if parent_hwnd != 0 && std::env::var_os("LURKR_NO_HWND").is_none() {
             crate::win_surface::VideoSurface::new(parent_hwnd as *mut std::ffi::c_void)
         } else {
             None
@@ -520,12 +524,15 @@ impl TwitchyApp {
             default_quality: "best".to_string(),
             default_muted: false,
             auto_refresh: true,
+            sidebar_open: false,
+            sidebar_next_refresh: None,
+            favorites: load_favorites(),
             images,
             stats,
             cpu: 0.0,
             ram: 0,
             next_stats: Instant::now(),
-            frame_debug: std::env::var_os("TWITCHY_DEBUG_STATS").is_some(),
+            frame_debug: std::env::var_os("LURKR_DEBUG_STATS").is_some(),
             ui_frames: 0,
             ui_uploads: 0,
             ui_work: Duration::ZERO,
@@ -562,10 +569,10 @@ impl TwitchyApp {
         app.refresh_directory(true);
 
         // Developer hook: launch straight into a channel for live testing.
-        if let Ok(channel) = std::env::var("TWITCHY_CHANNEL")
+        if let Ok(channel) = std::env::var("LURKR_CHANNEL")
             && let Ok(channel) = twitch::sanitize_channel(&channel)
         {
-            let quality = std::env::var("TWITCHY_QUALITY")
+            let quality = std::env::var("LURKR_QUALITY")
                 .ok()
                 .map(|value| value.trim().to_string())
                 .filter(|value| !value.is_empty());
@@ -718,7 +725,7 @@ impl TwitchyApp {
 // Navigation, playback & chat subscription
 // ---------------------------------------------------------------------------
 
-impl TwitchyApp {
+impl LurkrApp {
     fn submit_channel(&mut self) {
         match crate::twitch::sanitize_channel(&self.input) {
             Ok(channel) => {
@@ -811,7 +818,7 @@ impl TwitchyApp {
         self.quality_menu_open = false;
         self.quality_menu_just_opened = false;
         self.ctx
-            .send_viewport_cmd(ViewportCommand::Title(format!("TWITCHY // #{channel}")));
+            .send_viewport_cmd(ViewportCommand::Title(format!("LURKR // #{channel}")));
 
         let session = self.next_session;
         self.next_session = self.next_session.wrapping_add(1);
@@ -934,7 +941,7 @@ impl TwitchyApp {
                 self.home.restore_category();
                 self.ctx
                     .send_viewport_cmd(ViewportCommand::Title(format!(
-                        "TWITCHY // #{}",
+                        "LURKR // #{}",
                         watch.channel
                     )));
                 self.view = View::Watch(watch);
@@ -1126,7 +1133,7 @@ impl TwitchyApp {
                     } => {
                         // QA-only stage simulator for screenshot passes
                         // (Tuning / Buffering / Error slates).
-                        if let Ok(sim) = std::env::var("TWITCHY_SIM_STAGE")
+                        if let Ok(sim) = std::env::var("LURKR_SIM_STAGE")
                             && state == "playing"
                         {
                             match sim.trim() {
@@ -1243,7 +1250,7 @@ impl TwitchyApp {
                 if let Some(watch) = self.suspended_watch.take() {
                     self.ctx
                         .send_viewport_cmd(ViewportCommand::Title(format!(
-                            "TWITCHY // #{}",
+                            "LURKR // #{}",
                             watch.channel
                         )));
                     self.view = View::Watch(watch);
@@ -1260,6 +1267,20 @@ impl TwitchyApp {
     fn toggle_chat(&mut self) {
         self.chat_enabled = !self.chat_enabled;
         self.sync_chat_subscription();
+        self.ctx.request_repaint();
+    }
+
+    fn toggle_favorite(&mut self, login: &str) {
+        let key = login.trim().to_lowercase();
+        if key.is_empty() {
+            return;
+        }
+        if let Some(pos) = self.favorites.iter().position(|f| f == &key) {
+            self.favorites.remove(pos);
+        } else {
+            self.favorites.push(key);
+        }
+        save_favorites(&self.favorites);
         self.ctx.request_repaint();
     }
 
@@ -1412,7 +1433,7 @@ fn sync_watch_chat(
 // Keys
 // ---------------------------------------------------------------------------
 
-impl TwitchyApp {
+impl LurkrApp {
     fn handle_keys(&mut self) {
         if self.quality_menu_open && self.handle_quality_popup_keys() {
             return;
@@ -1533,7 +1554,7 @@ impl TwitchyApp {
 // Topbar, routes, toast, custom quality popup
 // ---------------------------------------------------------------------------
 
-impl TwitchyApp {
+impl LurkrApp {
     fn draw_topbar(&mut self, ui: &mut Ui) {
         let window_w = ui.ctx().content_rect().width();
         let bp = Bp::of(window_w);
@@ -1551,9 +1572,11 @@ impl TwitchyApp {
         let mut home_clicked = false;
         let mut chat_clicked = false;
         let mut settings_clicked = false;
+        let mut sidebar_clicked = false;
         let mut submit = false;
+        let sidebar_open = self.sidebar_open;
 
-        egui::Panel::top("twitchy-topbar")
+        egui::Panel::top("lurkr-topbar")
             .exact_size(bar_h)
             .frame(Frame::NONE.fill(theme::INK1))
             .show(ui, |ui| {
@@ -1571,6 +1594,62 @@ impl TwitchyApp {
                 let cy = rect.center().y;
                 let side = bp.side_margin();
                 let mut x = rect.left() + side;
+
+                // Sidebar toggle button (left of back arrow / logo).
+                let sb_rect = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
+                let sb_resp = ui.interact(
+                    sb_rect,
+                    ui.scope_id().with("topbar-sidebar"),
+                    Sense::click(),
+                );
+                let sb_t = ui.ctx().animate_bool_with_time(
+                    sb_resp.id.with("hover"),
+                    sb_resp.hovered() || sb_resp.is_pointer_button_down_on(),
+                    0.09,
+                );
+                if sidebar_open {
+                    painter.rect_filled(
+                        sb_rect,
+                        CornerRadius::same(theme::R_SM),
+                        theme::PURPLE_SOFT,
+                    );
+                    painter.rect_stroke(
+                        sb_rect,
+                        CornerRadius::same(theme::R_SM),
+                        Stroke::new(1.0, theme::VIOLET),
+                        StrokeKind::Inside,
+                    );
+                } else if sb_t > 0.01 {
+                    painter.rect_filled(
+                        sb_rect,
+                        CornerRadius::same(theme::R_SM),
+                        theme::alpha(theme::SURFACE2, (sb_t * 255.0) as u8),
+                    );
+                }
+                theme::paint_icon(
+                    &painter,
+                    Icon::Sidebar,
+                    Rect::from_center_size(sb_rect.center(), Vec2::splat(16.0)),
+                    if sidebar_open {
+                        theme::PURPLE_TEXT_HI
+                    } else {
+                        theme::mix(theme::TEXT_MID, theme::TEXT_HI, sb_t)
+                    },
+                    1.6,
+                );
+                if tooltip_exact(
+                    sb_resp.on_hover_cursor(CursorIcon::PointingHand),
+                    if sidebar_open {
+                        "Hide channels"
+                    } else {
+                        "Channels"
+                    },
+                )
+                .clicked()
+                {
+                    sidebar_clicked = true;
+                }
+                x += 32.0 + 8.0;
 
                 // Back button on non-Home routes.
                 if !is_home {
@@ -1613,11 +1692,11 @@ impl TwitchyApp {
                     x += 32.0 + 8.0;
                 }
 
-                // Tally Block lockup: TWITCHY // NATIVE (clickable -> Home).
+                // Tally Block lockup: LURKR // NATIVE (clickable -> Home).
                 let word_size = if bp == Bp::Narrow { 16.0 } else { 17.0 };
                 let wm = theme::single_galley(
                     &painter,
-                    "TWITCHY",
+                    "LURKR",
                     theme::font_silks_bold(word_size),
                     theme::TEXT_HI,
                     300.0,
@@ -1698,7 +1777,7 @@ impl TwitchyApp {
                     x += 1.0 + 16.0;
                 }
 
-                // Right cluster: CHAT switch (+ debug readout only when enabled).
+                // Right cluster: CHAT switch (only on Watch) + Settings gear (+ debug readout when enabled).
                 let chat_label_w =
                     theme::text_width(&painter, "CHAT", theme::font_silks(10.0));
                 let switch_w = 28.0 + 8.0 + 16.0 + 6.0 + chat_label_w;
@@ -1722,31 +1801,33 @@ impl TwitchyApp {
                     .unwrap_or(0.0);
                 let settings_btn_w = 32.0;
                 let settings_gap = 8.0;
-                let cluster_w = switch_w
-                    + settings_gap
+                let chat_part_w = if on_watch { switch_w + settings_gap } else { 0.0 };
+                let cluster_w = chat_part_w
                     + settings_btn_w
                     + if debug { 16.0 + 1.0 + 16.0 + dbg_w } else { 0.0 };
                 let cluster_start = rect.right() - side - cluster_w;
 
-                let switch_rect =
-                    Rect::from_min_size(pos2(cluster_start, cy - 16.0), vec2(switch_w, 32.0));
-                let switch_resp = ui
-                    .scope_builder(
-                        UiBuilder::new()
-                            .max_rect(switch_rect)
-                            .layout(Layout::left_to_right(Align::Center)),
-                        |ui| theme::switch(ui, chat_enabled, "CHAT", Icon::Chat),
-                    )
-                    .inner;
-                let switch_resp = tooltip_exact(
-                    switch_resp.on_hover_cursor(CursorIcon::PointingHand),
-                    "Chat (C)",
-                );
-                if switch_resp.clicked() {
-                    chat_clicked = true;
+                if on_watch {
+                    let switch_rect =
+                        Rect::from_min_size(pos2(cluster_start, cy - 16.0), vec2(switch_w, 32.0));
+                    let switch_resp = ui
+                        .scope_builder(
+                            UiBuilder::new()
+                                .max_rect(switch_rect)
+                                .layout(Layout::left_to_right(Align::Center)),
+                            |ui| theme::switch(ui, chat_enabled, "CHAT", Icon::Chat),
+                        )
+                        .inner;
+                    let switch_resp = tooltip_exact(
+                        switch_resp.on_hover_cursor(CursorIcon::PointingHand),
+                        "Chat (C)",
+                    );
+                    if switch_resp.clicked() {
+                        chat_clicked = true;
+                    }
                 }
 
-                let gear_x = cluster_start + switch_w + settings_gap;
+                let gear_x = cluster_start + chat_part_w;
                 let gear_rect =
                     Rect::from_min_size(pos2(gear_x, cy - 16.0), vec2(settings_btn_w, 32.0));
                 let gear_resp =
@@ -1810,7 +1891,7 @@ impl TwitchyApp {
                     painter.galley(dbg_rect.min, galley, theme::TEXT_LO);
                     let dbg_resp =
                         ui.interact(dbg_rect, ui.scope_id().with("topbar-debug"), Sense::hover());
-                    let _ = tooltip_exact(dbg_resp, "TWITCHY process usage");
+                    let _ = tooltip_exact(dbg_resp, "LURKR process usage");
                 }
 
                 // Search box + WATCH button.
@@ -1824,17 +1905,17 @@ impl TwitchyApp {
                     Bp::Compact => (34.0, 34.0),
                     Bp::Narrow => (32.0, 32.0),
                 };
-                let watch_x = cluster_start - 8.0 - watch_w;
                 let preferred: f32 = match bp {
                     Bp::Wide => 360.0,
                     Bp::Compact => 280.0,
                     Bp::Narrow => 240.0,
                 };
-                let available = (watch_x - 8.0 - x).max(0.0);
+                let available = (cluster_start - 8.0 - watch_w - 8.0 - x).max(0.0);
                 let search_w = preferred.min(available).max(160.0);
                 let box_rect =
                     Rect::from_min_size(pos2(x, cy - box_h * 0.5), vec2(search_w, box_h));
-                let input_id = ui.scope_id().with("twitchy-channel-input");
+                let watch_x = box_rect.right() + 8.0;
+                let input_id = ui.scope_id().with("lurkr-channel-input");
                 let focused = ui.memory(|memory| memory.has_focus(input_id));
                 if focused {
                     painter.rect_stroke(
@@ -1890,22 +1971,7 @@ impl TwitchyApp {
                     pos2(box_rect.right() - pad, box_rect.bottom() - 1.0),
                 );
                 let text_w = (text_rect.width() - 2.0).max(24.0);
-                // The field keeps a single-line hint that never clips: the
-                // full hint when it fits, otherwise a shorter one.
-                let hint_full = "channel or twitch.tv/…";
-                let hint_mid = "channel or URL";
-                let hint_text = if theme::text_width(&painter, hint_full, theme::font_vt(20.0)) + 4.0
-                    <= text_w
-                {
-                    hint_full
-                } else if theme::text_width(&painter, hint_mid, theme::font_vt(20.0)) + 4.0
-                    <= text_w
-                {
-                    hint_mid
-                } else {
-                    "channel"
-                };
-                let hint = RichText::new(hint_text)
+                let hint = RichText::new("username")
                     .font(theme::font_vt(20.0))
                     .color(theme::TEXT_LO);
                 let edit = TextEdit::singleline(&mut input)
@@ -1955,6 +2021,18 @@ impl TwitchyApp {
             });
 
         self.input = input;
+        if sidebar_clicked {
+            self.sidebar_open = !self.sidebar_open;
+            if self.sidebar_open {
+                self.refresh_directory(false);
+                self.sidebar_next_refresh =
+                    Some(Instant::now() + Duration::from_secs(30));
+            } else {
+                self.sidebar_next_refresh = None;
+            }
+            self.ctx.request_repaint();
+            return;
+        }
         if back_clicked {
             if on_watch {
                 self.leave_watch();
@@ -2147,7 +2225,7 @@ impl TwitchyApp {
 
         let mut picked: Option<usize> = None;
         let selected_index = self.quality_menu_sel;
-        egui::Area::new(Id::new("twitchy-quality-popup"))
+        egui::Area::new(Id::new("lurkr-quality-popup"))
             .order(Order::Foreground)
             .fixed_pos(popup_rect.min)
             .show(ctx, |ui| {
@@ -2261,7 +2339,7 @@ impl TwitchyApp {
         }
         let text = text.clone();
         let mut dismissed = false;
-        egui::Area::new(Id::new("twitchy-toast"))
+        egui::Area::new(Id::new("lurkr-toast"))
             .order(Order::Foreground)
             .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -24.0))
             .show(ctx, |ui| {
@@ -2402,7 +2480,7 @@ impl TwitchyApp {
 // eframe App
 // ---------------------------------------------------------------------------
 
-impl eframe::App for TwitchyApp {
+impl eframe::App for LurkrApp {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // The previous frame has been presented by now, so any deferred
         // surface growth lands on top of the parent's new layout.
@@ -2437,6 +2515,17 @@ impl eframe::App for TwitchyApp {
             self.draw_watch_view(ui);
         } else {
             self.draw_topbar(ui);
+            if self.sidebar_open {
+                let now = Instant::now();
+                let due = self
+                    .sidebar_next_refresh
+                    .is_none_or(|deadline| now >= deadline);
+                if due {
+                    self.refresh_directory(true);
+                    self.sidebar_next_refresh = Some(now + Duration::from_secs(30));
+                }
+                self.draw_sidebar(ui);
+            }
             if matches!(self.view, View::Home) {
                 self.draw_home(ui);
             } else if matches!(self.view, View::Category(_)) {
@@ -2597,6 +2686,36 @@ fn quality_label(watch: &Watch) -> String {
                 watch.selected_quality.to_uppercase()
             }
         })
+}
+
+fn favorites_path() -> std::path::PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        std::path::PathBuf::from(appdata)
+            .join("LurkR")
+            .join("favorites.txt")
+    } else {
+        std::path::PathBuf::from("favorites.txt")
+    }
+}
+
+fn load_favorites() -> Vec<String> {
+    let path = favorites_path();
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    text.lines()
+        .map(|l| l.trim().to_lowercase())
+        .filter(|l| !l.is_empty())
+        .collect()
+}
+
+fn save_favorites(favs: &[String]) {
+    let path = favorites_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let body = favs.join("\n");
+    let _ = std::fs::write(path, body);
 }
 
 fn format_viewers(count: u64) -> String {

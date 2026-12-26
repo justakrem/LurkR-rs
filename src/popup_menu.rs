@@ -232,7 +232,7 @@ mod imp {
     unsafe fn ensure_pixel_font() {
         FONT.call_once(|| unsafe {
             let bytes = include_bytes!("../assets/fonts/Silkscreen-Bold.ttf");
-            let path = std::env::temp_dir().join("twitchy-silkscreen-bold.ttf");
+            let path = std::env::temp_dir().join("lurkr-silkscreen-bold.ttf");
             if !path.exists() {
                 let _ = std::fs::write(&path, bytes);
             }

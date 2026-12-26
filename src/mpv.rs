@@ -57,7 +57,7 @@ struct MpvApi {
 
 fn candidate_paths() -> Vec<PathBuf> {
     let mut candidates = Vec::new();
-    if let Ok(path) = std::env::var("TWITCHY_MPV_PATH")
+    if let Ok(path) = std::env::var("LURKR_MPV_PATH")
         && !path.trim().is_empty()
     {
         candidates.push(PathBuf::from(path.trim()));
@@ -230,7 +230,7 @@ fn telemetry(
         (Some(stats), Some(pos)) => stats.behind(pos),
         _ => None,
     };
-    if std::env::var_os("TWITCHY_ADBLOCK_LOG").is_some() {
+    if std::env::var_os("LURKR_ADBLOCK_LOG").is_some() {
         match baseline {
             Some(stats) => eprintln!(
                 "[delay] tp={time_pos:?} pdt={:?} st={:?} window={:.2} elapsed={:.2} behind={behind_live:?}",
@@ -273,10 +273,12 @@ pub fn run(
         detail: format!("RESOLVING /{}", channel.to_uppercase()),
     });
 
-    let source = match HlsClient::new(http.clone(), &channel).resolve() {
+    let source = match HlsClient::new(http.clone(), &channel).resolve_with_retry(&stop) {
         Ok(source) => source,
         Err(err) => {
-            emit(PlayerEvent::Error(err));
+            if !stop.load(Ordering::SeqCst) {
+                emit(PlayerEvent::Error(err));
+            }
             return Ok(());
         }
     };
@@ -314,7 +316,7 @@ pub fn run(
     // (main or a clean alternate player type) the player should be on.
     let mut watcher = AdWatcher::new(http.clone(), &channel, source, variant.clone());
     let mut baseline = adblock::fetch_stats(&http, watcher.active_variant().url.as_str());
-    let log_ad = std::env::var_os("TWITCHY_ADBLOCK_LOG").is_some();
+    let log_ad = std::env::var_os("LURKR_ADBLOCK_LOG").is_some();
     let mut active_label = watcher.active_variant().label();
 
     let raw = unsafe { (api.create)() };
@@ -364,11 +366,11 @@ pub fn run(
     set_opt(&api, handle.raw, "volume", "80");
 
     // Developer tuning hooks for comparing GPU cost of decoder/output options.
-    if std::env::var_os("TWITCHY_MPV_LOG").is_some() {
+    if std::env::var_os("LURKR_MPV_LOG").is_some() {
         set_opt(&api, handle.raw, "terminal", "yes");
         set_opt(&api, handle.raw, "msg-level", "all=info");
     }
-    if let Ok(extra) = std::env::var("TWITCHY_MPV_OPTS") {
+    if let Ok(extra) = std::env::var("LURKR_MPV_OPTS") {
         for pair in extra.split_whitespace() {
             if let Some((name, value)) = pair.split_once('=') {
                 set_opt(&api, handle.raw, name, value);

@@ -1,4 +1,4 @@
-# TWITCHY
+# LURKR
 
 A native Twitch viewer in a single process (plus a native child HWND for the video
 surface). No WebView/WebView2, no Electron, no browser, no external player.
@@ -93,13 +93,13 @@ Global topbar (on every non-fullscreen route):
 - Back arrow on non-Home routes (tooltip `Home` on Watch, `All categories` on
   Category).
 - Clickable **Tally Block** logo (28 px, pixel glyph with a red tally pixel) and
-  `TWITCHY // NATIVE` lockup; the `// NATIVE` suffix is hidden on Narrow.
+  `LURKR // NATIVE` lockup; the `// NATIVE` suffix is hidden on Narrow.
 - Channel deck search: `twitch.tv/` prefix, VT323 20 field with hint
   `channel or twitch.tv/…` (empty by default), Enter submits.
 - Primary **WATCH** button. Invalid/empty input raises a styled toast at bottom
   center (auto-dismisses after 4 s).
 - **CHAT** switch (tooltip `Chat (C)`).
-- Optional `CPU n% · N MB` readout, shown only when `TWITCHY_DEBUG_STATS` is set.
+- Optional `CPU n% · N MB` readout, shown only when `LURKR_DEBUG_STATS` is set.
 
 Home content (one vertical scroll area, fixed 6 px scrollbar lane, scroll offset
 remembered when returning from Watch or Category):
@@ -122,7 +122,7 @@ remembered when returning from Watch or Category):
    Header shows real counts and update age, an `UPDATING…` state, or
    `REFRESH FAILED · …` in amber while keeping existing content, plus a refresh
    icon button.
-5. **Footer** — `TWITCHY // NATIVE`, channel/category counts and update age,
+5. **Footer** — `LURKR // NATIVE`, channel/category counts and update age,
    `AUTO-REFRESH 60S · NATIVE HLS + IRC`.
 
 States:
@@ -250,7 +250,7 @@ a full-height chat rail on the right.
   - No composer — chat is read-only.
 - `INFO` tab: `CONNECTION` (state + detail), `TRANSCRIPT` (message count,
   providers), `PLAYER` (quality, ad-block, live edge, surface mode, wrapped status
-  detail, and `A/V SYNC` only when `TWITCHY_DEBUG_STATS` is set).
+  detail, and `A/V SYNC` only when `LURKR_DEBUG_STATS` is set).
 - Footer (28 px): `READ-ONLY · NATIVE IRC · BTTV/FFZ/7TV`.
 - Toggling chat off (C key, topbar switch, or rail close icon) aborts the IRC
   bridge task, drops the transcript, badges, emotes and chat textures, and stops
@@ -301,37 +301,37 @@ playback worker (`src/adblock.rs`):
 - **No fake UI:** no countdowns, progress bars or skip buttons.
 - **Surface and status:** current state is shown in the status strip, fullscreen
   HUD and chat INFO tab.
-- **Test hooks:** `TWITCHY_ADBLOCK_SIM=<secs>` pretends the main playlist is
-  stitched for the first N seconds; adding `TWITCHY_ADBLOCK_SIM_ALL=1` makes
+- **Test hooks:** `LURKR_ADBLOCK_SIM=<secs>` pretends the main playlist is
+  stitched for the first N seconds; adding `LURKR_ADBLOCK_SIM_ALL=1` makes
   backups look stitched too (exercises the fallback slate).
 
 The same playlist poll also computes the live-edge delay (`X-SERVER-TIME` vs the
 first `EXT-X-PROGRAM-DATE-TIME` and the player's `time-pos`).
 
-Disable with `TWITCHY_ADBLOCK=off` (or `0`/`false`/`no`/`disabled`).
+Disable with `LURKR_ADBLOCK=off` (or `0`/`false`/`no`/`disabled`).
 
 ---
 
 ## Environment variables
 
-Every `TWITCHY_*` variable read by the code (plus `WGPU_BACKEND`):
+Every `LURKR_*` variable read by the code (plus `WGPU_BACKEND`):
 
 | Variable | Meaning | Default |
 | --- | --- | --- |
-| `TWITCHY_CHANNEL` | Open a channel immediately at startup (sanitized; invalid names ignored) | unset |
-| `TWITCHY_QUALITY` | Initial quality for `TWITCHY_CHANNEL` (e.g. `1080p60`, `720p60`, `source`, `160p`); only read together with `TWITCHY_CHANNEL` | `best` |
-| `TWITCHY_CHAT` | `off`/`0`/`false`/`no` starts with chat disabled | on |
-| `TWITCHY_DEBUG_STATS` | Any value enables: topbar CPU/RAM readout, A/V sync in the status strip and chat INFO tab, GPU info and periodic UI frame/upload stats on stderr, mpv→VLC fallback notes | unset |
-| `TWITCHY_PLAYER` | `vlc` bypasses libmpv and uses libVLC | unset (libmpv first) |
-| `TWITCHY_NO_HWND` | Do not create the child video HWND; forces the libVLC vmem + wgpu shader path | unset |
-| `TWITCHY_MPV_PATH` | Explicit path to `libmpv-2.dll` | search order below |
-| `TWITCHY_MPV_OPTS` | Extra mpv options as whitespace-separated `name=value` pairs | none |
-| `TWITCHY_MPV_LOG` | Enable libmpv terminal logging (`terminal=yes`, `msg-level=all=info`) | unset |
-| `TWITCHY_VLC_PATH` | Explicit path to `libvlc.dll` | search order below |
-| `TWITCHY_ADBLOCK` | `off`/`0`/`false`/`no`/`disabled` disables native ad-blocking | on |
-| `TWITCHY_ADBLOCK_LOG` | Print ad-block detections, backup resolution and reload decisions to stderr | unset |
-| `TWITCHY_ADBLOCK_SIM` | `<seconds>`: developer test hook — pretend the main playlist is stitched for N seconds | unset |
-| `TWITCHY_ADBLOCK_SIM_ALL` | With `TWITCHY_ADBLOCK_SIM`, also treat backup streams as stitched (forces fallback) | off |
+| `LURKR_CHANNEL` | Open a channel immediately at startup (sanitized; invalid names ignored) | unset |
+| `LURKR_QUALITY` | Initial quality for `LURKR_CHANNEL` (e.g. `1080p60`, `720p60`, `source`, `160p`); only read together with `LURKR_CHANNEL` | `best` |
+| `LURKR_CHAT` | `off`/`0`/`false`/`no` starts with chat disabled | on |
+| `LURKR_DEBUG_STATS` | Any value enables: topbar CPU/RAM readout, A/V sync in the status strip and chat INFO tab, GPU info and periodic UI frame/upload stats on stderr, mpv→VLC fallback notes | unset |
+| `LURKR_PLAYER` | `vlc` bypasses libmpv and uses libVLC | unset (libmpv first) |
+| `LURKR_NO_HWND` | Do not create the child video HWND; forces the libVLC vmem + wgpu shader path | unset |
+| `LURKR_MPV_PATH` | Explicit path to `libmpv-2.dll` | search order below |
+| `LURKR_MPV_OPTS` | Extra mpv options as whitespace-separated `name=value` pairs | none |
+| `LURKR_MPV_LOG` | Enable libmpv terminal logging (`terminal=yes`, `msg-level=all=info`) | unset |
+| `LURKR_VLC_PATH` | Explicit path to `libvlc.dll` | search order below |
+| `LURKR_ADBLOCK` | `off`/`0`/`false`/`no`/`disabled` disables native ad-blocking | on |
+| `LURKR_ADBLOCK_LOG` | Print ad-block detections, backup resolution and reload decisions to stderr | unset |
+| `LURKR_ADBLOCK_SIM` | `<seconds>`: developer test hook — pretend the main playlist is stitched for N seconds | unset |
+| `LURKR_ADBLOCK_SIM_ALL` | With `LURKR_ADBLOCK_SIM`, also treat backup streams as stitched (forces fallback) | off |
 | `WGPU_BACKEND` | Overrides the wgpu backend; on Windows the app sets `dx12` if unset (avoids crashes in some Intel Vulkan drivers) | `dx12` on Windows |
 
 ---
@@ -351,24 +351,24 @@ cargo build --release
 cargo run --release
 ```
 
-The window title is `TWITCHY // NATIVE`; default size is 1024×600 logical,
+The window title is `LURKR // NATIVE`; default size is 1024×600 logical,
 minimum 720×440 logical, centered.
 
 ### Runtime player libraries
 
 `libmpv` (primary):
 
-- Lookup order: `TWITCHY_MPV_PATH`, `libmpv-2.dll` / `mpv-2.dll` next to
-  `twitchy.exe`, `%LOCALAPPDATA%\Programs\Stream Tube\libmpv-2.dll`,
+- Lookup order: `LURKR_MPV_PATH`, `libmpv-2.dll` / `mpv-2.dll` next to
+  `lurkr.exe`, `%LOCALAPPDATA%\Programs\Stream Tube\libmpv-2.dll`,
   `%LOCALAPPDATA%\Programs\mpv\libmpv-2.dll`, `%ProgramFiles%\mpv\libmpv-2.dll`,
   then bare `libmpv-2.dll` / `mpv-2.dll` via the loader search path.
 - Options include `vo=gpu`, `gpu-api=d3d11`, `gpu-dumb-mode=yes`,
   `hwdec=auto-safe`, `video-sync=audio`, `framedrop=vo`, volume 80.
 
 `libVLC` 3.x (64-bit fallback, used if libmpv fails/loads unavailable or
-`TWITCHY_PLAYER=vlc`):
+`LURKR_PLAYER=vlc`):
 
-- Lookup order: `TWITCHY_VLC_PATH`, `%ProgramFiles%\VideoLAN\VLC\libvlc.dll`,
+- Lookup order: `LURKR_VLC_PATH`, `%ProgramFiles%\VideoLAN\VLC\libvlc.dll`,
   `%ProgramFiles(x86)%\VideoLAN\VLC\libvlc.dll`, bare `libvlc.dll`.
 - Uses hardware decoding (`--avcodec-hw=any`), 1 s network cache and late-frame
   dropping. With no HWND it outputs I420 planes through the vmem callbacks and the
@@ -382,7 +382,7 @@ compile time.
 
 Source 1080p60 needs roughly 8.5 Mbit/s and 720p60 about 3.5 Mbit/s. On slower
 lines, pick a lower quality from the quality button popup or launch with
-`TWITCHY_CHANNEL` + `TWITCHY_QUALITY`.
+`LURKR_CHANNEL` + `LURKR_QUALITY`.
 
 ---
 
@@ -432,7 +432,7 @@ lines, pick a lower quality from the quality button popup or launch with
   Turning chat off stops IRC and drops chat textures.
 - **Images:** loaded on background threads, never blocking a frame. Photos use
   LINEAR filtering and resize once off the UI thread; badges/emotes stay NEAREST.
-- **Debug stats:** `TWITCHY_DEBUG_STATS=1` shows process CPU and working-set RAM in
+- **Debug stats:** `LURKR_DEBUG_STATS=1` shows process CPU and working-set RAM in
   the topbar (sampled once a second with `GetProcessTimes` /
   `K32GetProcessMemoryInfo` on Windows) and prints UI frame stats to stderr. No
   other mode shows it.

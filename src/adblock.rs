@@ -4,7 +4,7 @@
 //! vaft's core trick is to request the channel through alternate player types
 //! (`embed`, `popout`, `autoplay`), whose streams are usually ad-free, and to
 //! keep the players on the clean alternate stream while the main stream is
-//! stitched. TWITCHY does this natively without browser hooks:
+//! stitched. LURKR does this natively without browser hooks:
 //!
 //! * the playback worker polls the active media playlist roughly once a second
 //!   and looks for Twitch's `stitched` ad signifier;
@@ -63,9 +63,9 @@ impl PlayerKind {
     }
 }
 
-/// Whether native ad-blocking is enabled (`TWITCHY_ADBLOCK`, on by default).
+/// Whether native ad-blocking is enabled (`LURKR_ADBLOCK`, on by default).
 pub fn enabled_from_env() -> bool {
-    std::env::var("TWITCHY_ADBLOCK")
+    std::env::var("LURKR_ADBLOCK")
         .map(|value| {
             !matches!(
                 value.trim().to_ascii_lowercase().as_str(),
@@ -292,12 +292,12 @@ pub struct AdWatcher {
     tried: Vec<PlayerKind>,
     state: AdState,
     baseline: Option<MediaStats>,
-    /// Developer test hook (`TWITCHY_ADBLOCK_SIM=<secs>`): pretend the main
+    /// Developer test hook (`LURKR_ADBLOCK_SIM=<secs>`): pretend the main
     /// playlist is stitched for the first N seconds.
     sim_until: Option<Instant>,
-    /// With `TWITCHY_ADBLOCK_SIM_ALL=1` backup streams look stitched too.
+    /// With `LURKR_ADBLOCK_SIM_ALL=1` backup streams look stitched too.
     sim_all: bool,
-    /// With `TWITCHY_ADBLOCK_SIM_MIDROLL=1` the simulated ad is a midroll.
+    /// With `LURKR_ADBLOCK_SIM_MIDROLL=1` the simulated ad is a midroll.
     sim_midroll: bool,
 }
 
@@ -309,12 +309,12 @@ impl AdWatcher {
         main_variant: Variant,
     ) -> Self {
         let enabled = enabled_from_env();
-        let sim_frame = std::env::var("TWITCHY_ADBLOCK_SIM")
+        let sim_frame = std::env::var("LURKR_ADBLOCK_SIM")
             .ok()
             .and_then(|value| value.trim().parse::<f64>().ok())
             .filter(|secs| *secs > 0.0);
         let sim_until = sim_frame.map(|secs| Instant::now() + Duration::from_secs_f64(secs));
-        let sim_all = std::env::var("TWITCHY_ADBLOCK_SIM_ALL")
+        let sim_all = std::env::var("LURKR_ADBLOCK_SIM_ALL")
             .map(|value| {
                 !matches!(
                     value.trim().to_ascii_lowercase().as_str(),
@@ -322,7 +322,7 @@ impl AdWatcher {
                 )
             })
             .unwrap_or(false);
-        let sim_midroll = std::env::var("TWITCHY_ADBLOCK_SIM_MIDROLL")
+        let sim_midroll = std::env::var("LURKR_ADBLOCK_SIM_MIDROLL")
             .map(|value| {
                 !matches!(
                     value.trim().to_ascii_lowercase().as_str(),
@@ -376,7 +376,7 @@ impl AdWatcher {
         let source = HlsClient::new(self.http.clone(), &self.channel)
             .resolve_with_player(kind.as_str())
             .ok();
-        if std::env::var_os("TWITCHY_ADBLOCK_LOG").is_some() {
+        if std::env::var_os("LURKR_ADBLOCK_LOG").is_some() {
             eprintln!(
                 "[adblock] resolve {} for /{}: {}",
                 kind.as_str(),
@@ -410,7 +410,7 @@ impl AdWatcher {
             };
             let sim_ad = sim_all && self.sim_active();
             if has_ad_signifier(&body) || sim_ad {
-                if std::env::var_os("TWITCHY_ADBLOCK_LOG").is_some() {
+                if std::env::var_os("LURKR_ADBLOCK_LOG").is_some() {
                     eprintln!("[adblock] backup {} is stitched too", kind.as_str());
                 }
                 continue;
@@ -431,7 +431,7 @@ impl AdWatcher {
         if !self.state.enabled {
             return AdUpdate::None;
         }
-        let log = std::env::var_os("TWITCHY_ADBLOCK_LOG").is_some();
+        let log = std::env::var_os("LURKR_ADBLOCK_LOG").is_some();
         let sim = self.sim_active();
         let main_body = match fetch_playlist(&self.http, &self.main_variant.url) {
             Ok(body) => body,

@@ -1,4 +1,4 @@
-﻿//! libVLC-backed live playback.
+//! libVLC-backed live playback.
 //!
 //! Twitch's HLS URLs need the GQL playback token, which libVLC cannot
 //! negotiate, so [`HlsClient`] resolves the master playlist and we hand the
@@ -98,10 +98,10 @@ impl Playback {
             let stop = Arc::clone(&stop);
             let paused = Arc::clone(&paused);
             std::thread::Builder::new()
-                .name(format!("twitchy-player-{session}"))
+                .name(format!("lurkr-player-{session}"))
                 .spawn(move || {
-                    let use_hwnd = hwnd.filter(|_| std::env::var_os("TWITCHY_NO_HWND").is_none());
-                    let force_vlc = std::env::var("TWITCHY_PLAYER")
+                    let use_hwnd = hwnd.filter(|_| std::env::var_os("LURKR_NO_HWND").is_none());
+                    let force_vlc = std::env::var("LURKR_PLAYER")
                         .map(|v| v.eq_ignore_ascii_case("vlc"))
                         .unwrap_or(false);
 
@@ -121,7 +121,7 @@ impl Playback {
                         ) {
                             Ok(()) => return,
                             Err(err) => {
-                                if std::env::var_os("TWITCHY_DEBUG_STATS").is_some() {
+                                if std::env::var_os("LURKR_DEBUG_STATS").is_some() {
                                     eprintln!("[mpv] fallback to libVLC: {err}");
                                 }
                             }
@@ -258,7 +258,7 @@ const STATE_ERROR: c_int = 7;
 
 fn load_vlc() -> Result<VlcApi, String> {
     let mut candidates: Vec<PathBuf> = Vec::new();
-    if let Ok(path) = std::env::var("TWITCHY_VLC_PATH") {
+    if let Ok(path) = std::env::var("LURKR_VLC_PATH") {
         candidates.push(PathBuf::from(path));
     }
     #[cfg(windows)]
@@ -295,7 +295,7 @@ fn load_vlc() -> Result<VlcApi, String> {
         }
     }
     Err(if last_error.is_empty() {
-        "VLC was not found. Install VLC 3.x (64-bit) or set TWITCHY_VLC_PATH.".to_string()
+        "VLC was not found. Install VLC 3.x (64-bit) or set LURKR_VLC_PATH.".to_string()
     } else {
         format!("VLC could not be loaded: {last_error}")
     })
@@ -388,7 +388,7 @@ impl FrameSink {
             height: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
             locked: AtomicUsize::new(0),
-            stats: std::env::var_os("TWITCHY_DEBUG_STATS").is_some(),
+            stats: std::env::var_os("LURKR_DEBUG_STATS").is_some(),
             frames: AtomicU64::new(0),
             overwritten: AtomicU64::new(0),
             last_report: Mutex::new(Instant::now()),
@@ -608,10 +608,12 @@ fn run(
         detail: format!("RESOLVING /{}", channel.to_uppercase()),
     });
 
-    let source = match HlsClient::new(http.clone(), &channel).resolve() {
+    let source = match HlsClient::new(http.clone(), &channel).resolve_with_retry(&stop) {
         Ok(source) => source,
         Err(err) => {
-            emit(PlayerEvent::Error(err));
+            if !stop.load(Ordering::SeqCst) {
+                emit(PlayerEvent::Error(err));
+            }
             return;
         }
     };
@@ -651,7 +653,7 @@ fn run(
         crate::adblock::AdWatcher::new(http.clone(), &channel, source, variant.clone());
     let mut baseline =
         crate::adblock::fetch_stats(&http, watcher.active_variant().url.as_str());
-    let log_ad = std::env::var_os("TWITCHY_ADBLOCK_LOG").is_some();
+    let log_ad = std::env::var_os("LURKR_ADBLOCK_LOG").is_some();
 
     let sink = Box::new(FrameSink::new(
         ctx.clone(),

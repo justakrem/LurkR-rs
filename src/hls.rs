@@ -74,6 +74,46 @@ impl HlsClient {
         self.resolve_with_player("site")
     }
 
+    /// Like [`resolve`], but retries transient startup failures (GraphQL token
+    /// hiccups, cold TLS/DNS stalls, temporary usher 5xx/404) up to 2 extra
+    /// times with short backoff. Stops early when `stop` is set or when the
+    /// channel appears genuinely offline / unavailable.
+    pub fn resolve_with_retry(
+        &self,
+        stop: &std::sync::atomic::AtomicBool,
+    ) -> Result<StreamSource, String> {
+        let mut last_err = String::new();
+        for attempt in 0..3u32 {
+            if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("Cancelled.".to_string());
+            }
+            match self.resolve() {
+                Ok(source) => return Ok(source),
+                Err(err) => {
+                    let lower = err.to_lowercase();
+                    let permanent = lower.contains("offline")
+                        || lower.contains("not found")
+                        || lower.contains("suspended")
+                        || lower.contains("no such channel");
+                    last_err = err;
+                    if permanent || attempt == 2 {
+                        break;
+                    }
+                    let wait_ms = if attempt == 0 { 350 } else { 700 };
+                    let mut waited = 0u64;
+                    while waited < wait_ms {
+                        if stop.load(std::sync::atomic::Ordering::SeqCst) {
+                            return Err("Cancelled.".to_string());
+                        }
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                        waited += 50;
+                    }
+                }
+            }
+        }
+        Err(last_err)
+    }
+
     /// Resolves the channel as a specific Twitch player type (`site`, `embed`,
     /// `popout`, `autoplay`). Alternate player types are how native ad-blocking
     /// sidesteps stitched ads, mirroring `pixeltris/TwitchAdSolutions`.

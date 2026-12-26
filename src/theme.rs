@@ -1,4 +1,4 @@
-//! TWITCHY design system — "MIDNIGHT MASTER CONTROL".
+//! LURKR design system — "MIDNIGHT MASTER CONTROL".
 //!
 //! A late-night broadcast control room crossed with an editorial TV guide.
 //! Flat ink surfaces, 1 px hairlines, a single violet accent and a two-voice
@@ -611,6 +611,8 @@ pub enum Icon {
     ChatWait,
     Check,
     Settings,
+    Heart,
+    Sidebar,
 }
 
 fn arc(center: Pos2, radius: f32, start: f32, end: f32, steps: usize) -> Vec<Pos2> {
@@ -806,6 +808,31 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32, str
                 round_seg(inner, outer);
             }
         }
+        Icon::Heart => {
+            let pts = [
+                p(12.0, 20.0),
+                p(5.0, 13.0),
+                p(4.0, 9.0),
+                p(6.5, 5.5),
+                p(9.8, 5.5),
+                p(12.0, 8.2),
+                p(14.2, 5.5),
+                p(17.5, 5.5),
+                p(20.0, 9.0),
+                p(19.0, 13.0),
+                p(12.0, 20.0),
+            ];
+            stroke_path(painter, &pts, s, true);
+        }
+        Icon::Sidebar => {
+            painter.rect_stroke(
+                Rect::from_min_max(p(3.0, 4.5), p(21.0, 19.5)),
+                CornerRadius::same(3),
+                s,
+                StrokeKind::Middle,
+            );
+            round_seg(p(9.0, 4.5), p(9.0, 19.5));
+        }
         Icon::Clock => {
             painter.circle_stroke(p(12.0, 12.0), 8.5 * unit, s);
             round_seg(p(12.0, 7.0), p(12.0, 12.2));
@@ -851,7 +878,7 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32, str
 // Brand mark — "Tally Block"
 // ---------------------------------------------------------------------------
 
-/// 28×28 violet tile with a 4 px pixel "T" in cream and a live-red tally pixel.
+/// 28×28 violet tile with a 4 px pixel "L" in cream and a live-red tally pixel.
 /// Painted from filled rects on a 28-unit grid scaled to `rect` (square).
 pub fn paint_tally_block(painter: &Painter, rect: Rect) {
     let s = rect.width().min(rect.height()) / 28.0;
@@ -863,8 +890,8 @@ pub fn paint_tally_block(painter: &Painter, rect: Rect) {
     };
     let radius = CornerRadius::same(6);
     painter.rect_filled(rect, radius, ACCENT);
-    painter.rect_filled(at(4.0, 5.0, 20.0, 4.0), CornerRadius::ZERO, CREAM);
-    painter.rect_filled(at(12.0, 9.0, 4.0, 16.0), CornerRadius::ZERO, CREAM);
+    painter.rect_filled(at(6.0, 5.0, 4.0, 18.0), CornerRadius::ZERO, CREAM);
+    painter.rect_filled(at(6.0, 19.0, 12.0, 4.0), CornerRadius::ZERO, CREAM);
     painter.rect_filled(at(20.0, 20.0, 4.0, 4.0), CornerRadius::ZERO, LIVE);
     painter.line_segment(
         [pos2(rect.left() + 7.0 * s, rect.top() + 1.0), pos2(rect.right() - 7.0 * s, rect.top() + 1.0)],

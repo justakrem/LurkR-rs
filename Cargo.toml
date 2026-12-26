@@ -1,5 +1,5 @@
 [package]
-name = "twitchy"
+name = "lurkr"
 version = "0.2.0"
 edition = "2024"
 description = "Native pixel Twitch client: egui UI, embedded libmpv/libVLC playback, and Rust IRC chat"

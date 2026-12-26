@@ -809,7 +809,7 @@ fn paint_footer(
     let cy = line_y + 1.0 + 26.0;
     let font = theme::font_silks(9.0);
     let mut x = left;
-    let brand = painter.layout_no_wrap("TWITCHY".to_string(), font.clone(), theme::TEXT_MID);
+    let brand = painter.layout_no_wrap("LURKR".to_string(), font.clone(), theme::TEXT_MID);
     painter.galley(pos2(x, cy - brand.size().y * 0.5), brand.clone(), theme::TEXT_MID);
     x += brand.size().x + 8.0;
     let slashes = painter.layout_no_wrap("//".to_string(), font.clone(), theme::CREAM);

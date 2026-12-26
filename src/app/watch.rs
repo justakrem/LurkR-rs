@@ -98,7 +98,7 @@ pub(super) fn stream_title(watch: &Watch) -> String {
 
 /// Keeps the native child HWND aligned with the 16:9 stage ONLY while the
 /// stage is live. Slates hide the HWND so egui can paint in its place.
-pub(super) fn sync_surface(app: &mut TwitchyApp, ctx: &Context, stage_rect: Rect, stage: Stage) {
+pub(super) fn sync_surface(app: &mut LurkrApp, ctx: &Context, stage_rect: Rect, stage: Stage) {
     let Some(surface) = &mut app.video_surface else {
         app.surface_pending_bounds = None;
         return;
@@ -157,12 +157,12 @@ fn rail_width(bp: Bp) -> f32 {
 
 /// Right-hand chat rail: 44 px header, 34 px tab/option row, transcript or
 /// INFO tab, and a 28 px read-only footer.
-pub fn draw_chat_rail(app: &mut TwitchyApp, ui: &mut Ui, watch: &mut Watch) {
+pub fn draw_chat_rail(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
     let window_w = ui.ctx().content_rect().width();
     let bp = Bp::of(window_w);
     let rail_w = rail_width(bp);
 
-    egui::Panel::right("twitchy-chat-rail")
+    egui::Panel::right("lurkr-chat-rail")
         .resizable(false)
         .show_separator_line(false)
         .exact_size(rail_w)
@@ -425,7 +425,7 @@ pub fn draw_chat_rail(app: &mut TwitchyApp, ui: &mut Ui, watch: &mut Watch) {
 
 /// INFO tab: read-only diagnostics with labels in Silkscreen and wrapped
 /// values in VT323. Viewport/state strings belong here, never in the strip.
-fn draw_info_tab(painter: &egui::Painter, body: Rect, watch: &Watch, app: &TwitchyApp) {
+fn draw_info_tab(painter: &egui::Painter, body: Rect, watch: &Watch, app: &LurkrApp) {
     let p = painter.with_clip_rect(body.intersect(painter.clip_rect()));
     let x = body.left() + 14.0;
     let w = (body.width() - 28.0).max(40.0);
@@ -917,7 +917,7 @@ fn draw_status_strip(ui: &Ui, rect: Rect, watch: &Watch, debug: bool) {
 
 /// Draws the windowed player: header, status strip, bezel/deck, 16:9 stage
 /// (native HWND or designed slate) and the persistent controls pod.
-pub fn draw_windowed(app: &mut TwitchyApp, ui: &mut Ui, watch: &mut Watch) {
+pub fn draw_windowed(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
     let ctx = ui.ctx().clone();
     let window_w = ctx.content_rect().width();
     let bp = Bp::of(window_w);
@@ -953,14 +953,17 @@ pub fn draw_windowed(app: &mut TwitchyApp, ui: &mut Ui, watch: &mut Watch) {
             let block_x = col.left() + (col_w - deck_w) * 0.5;
             let top = col.top() + top_pad;
 
-            let header_rect = Rect::from_min_size(pos2(block_x, top), vec2(deck_w, header_h));
+            let deck_rect = Rect::from_min_size(
+                pos2(block_x, top),
+                vec2(deck_w, deck_h),
+            );
             let strip_rect = Rect::from_min_size(
-                pos2(block_x, header_rect.bottom() + gap),
+                pos2(block_x, deck_rect.bottom() + gap),
                 vec2(deck_w, strip_h),
             );
-            let deck_rect = Rect::from_min_size(
+            let header_rect = Rect::from_min_size(
                 pos2(block_x, strip_rect.bottom() + gap),
-                vec2(deck_w, deck_h),
+                vec2(deck_w, header_h),
             );
             let stage_rect = Rect::from_min_size(
                 pos2(deck_rect.left() + deck_pad, deck_rect.top() + deck_pad),
@@ -1037,7 +1040,7 @@ fn paint_focus_ring(painter: &egui::Painter, rect: Rect, radius: u8) {
 /// pod rect (POD0 fill painted here); in fullscreen HUD it lays the same flat
 /// controls out over the caller's opaque bottom bar.
 pub(super) fn draw_pod_contents(
-    app: &mut TwitchyApp,
+    app: &mut LurkrApp,
     ui: &mut Ui,
     watch: &mut Watch,
     rect: Rect,

@@ -82,7 +82,7 @@ impl ImageCache {
             let results = result_tx.clone();
             let client = client.clone();
             std::thread::Builder::new()
-                .name(format!("twitchy-image-{index}"))
+                .name(format!("lurkr-image-{index}"))
                 .spawn(move || {
                     while let Ok(job) = jobs.recv() {
                         let decoded = fetch(&client, &job.url, job.kind);
@@ -142,7 +142,7 @@ impl ImageCache {
             match result {
                 Ok(image) => {
                     let texture = ctx.load_texture(
-                        format!("twitchy-image:{url}"),
+                        format!("lurkr-image:{url}"),
                         image,
                         kind.texture_options(),
                     );

@@ -4,7 +4,7 @@
 //! cleanly hidden when opened from Watch and Back / Esc returns to the exact
 //! previous view (resuming any suspended stream).
 
-use super::TwitchyApp;
+use super::LurkrApp;
 use crate::chatview::ChatSize;
 use crate::theme::{self, Bp, Icon};
 use egui::{
@@ -33,7 +33,7 @@ const SHORTCUTS: [(&str, &str); 7] = [
     ("ENTER", "Confirm quality / submit channel"),
 ];
 
-impl TwitchyApp {
+impl LurkrApp {
     pub(super) fn draw_settings(&mut self, ui: &mut Ui) {
         let bp = Bp::of(ui.available_width());
         let side = bp.side_margin();
@@ -201,7 +201,7 @@ impl TwitchyApp {
                                     setting_row(
                                         ui,
                                         "Native ad-blocking",
-                                        "Controlled via TWITCHY_ADBLOCK env var at launch.",
+                                        "Controlled via LURKR_ADBLOCK env var at launch.",
                                         |ui| {
                                             let (text, fg, bg, border) = if adblock_on {
                                                 (
@@ -278,7 +278,7 @@ impl TwitchyApp {
                                     ui.label(theme::silks(
                                         9.0,
                                         theme::TEXT_LO,
-                                        "TWITCHY // NATIVE",
+                                        "LURKR // NATIVE",
                                     ));
                                     ui.label(theme::silks(9.0, theme::LINE3, "·"));
                                     ui.label(theme::silks(

@@ -287,7 +287,7 @@ pub async fn fetch_directory(
     categories_limit: usize,
 ) -> Result<DirectoryData, String> {
     // QA-only simulator for the Home empty / error panels.
-    if let Ok(mode) = std::env::var("TWITCHY_SIM_HOME") {
+    if let Ok(mode) = std::env::var("LURKR_SIM_HOME") {
         match mode.trim() {
             "empty" => return Ok(DirectoryData::default()),
             "error" => {
@@ -328,7 +328,7 @@ pub async fn fetch_category_channels(
     limit: usize,
 ) -> Result<Vec<TopChannel>, String> {
     // QA-only simulator for the Category empty / error panels.
-    if let Ok(mode) = std::env::var("TWITCHY_SIM_CATEGORY") {
+    if let Ok(mode) = std::env::var("LURKR_SIM_CATEGORY") {
         match mode.trim() {
             "empty" => return Ok(Vec::new()),
             "error" => {

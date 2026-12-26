@@ -157,7 +157,7 @@ pub(super) fn centered_wrap(
 
 /// Draws the fullscreen watch view: opaque HUD bars when visible, pure fitted
 /// video when hidden, and full-window slates for non-live states.
-pub(super) fn draw_fullscreen(app: &mut TwitchyApp, ui: &mut Ui, watch: &mut Watch) {
+pub(super) fn draw_fullscreen(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
     let ctx = ui.ctx().clone();
     let now = Instant::now();
     let stage = stage_of(watch);
