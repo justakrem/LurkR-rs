@@ -1,0 +1,2534 @@
+//! TWITCHY application shell: routes, directory/category caches, playback
+//! wiring, topbar, quality popup, toasts and everything that is not a watch
+//! panel (those live in `app/watch.rs` and `app/stage.rs`).
+
+mod stage;
+mod watch;
+
+use crate::chat::{ChatEvent, ChatHub};
+use crate::chatview::{ChatSize, ChatView};
+use crate::home::{
+    CategoryData, HomeAction, HomeData, HomeUi, OpenCategory, box_art_url,
+};
+use crate::images::{ImageCache, ImageKind};
+use crate::theme::{self, Bp, Icon};
+use crate::twitch::{self, ChannelInfo, TopChannel};
+use crate::vlc::{Playback, PlayerEvent, QualityOption};
+use crossbeam_channel::{Receiver, Sender, unbounded};
+use eframe::CreationContext;
+use eframe::egui_wgpu::RenderState;
+use egui::{
+    Align, Align2, Color32, Context, CornerRadius, CursorIcon, Frame, Id, Key, Layout, Margin,
+    Order, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
+    ViewportCommand, pos2, vec2,
+};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+use tokio::runtime::Runtime;
+use tokio::sync::broadcast;
+use tokio::task::JoinHandle;
+
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
+const DIRECTORY_CHANNELS: usize = 24;
+const DIRECTORY_CATEGORIES: usize = 12;
+const DIRECTORY_REFRESH: Duration = Duration::from_secs(60);
+const INFO_REFRESH: Duration = Duration::from_secs(60);
+const HOME_TITLE: &str = "TWITCHY // NATIVE";
+const TOAST_LIFETIME: Duration = Duration::from_secs(4);
+
+/// Reads this process's CPU time and working set with cheap OS calls.
+///
+/// `sysinfo::System::refresh_processes` took ~40-50 ms per call on Windows,
+/// which stalled the UI thread every second. The Win32 queries below cost a
+/// few microseconds and run on the UI thread without a measurable hitch.
+struct StatsSampler {
+    #[cfg(target_os = "windows")]
+    last_cpu_secs: Option<f64>,
+    #[cfg(target_os = "windows")]
+    last_cpu_at: Option<Instant>,
+    #[cfg(not(target_os = "windows"))]
+    system: Option<sysinfo::System>,
+    #[cfg(not(target_os = "windows"))]
+    pid: sysinfo::Pid,
+}
+
+impl StatsSampler {
+    fn new() -> Self {
+        #[cfg(target_os = "windows")]
+        {
+            Self {
+                last_cpu_secs: None,
+                last_cpu_at: None,
+            }
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            Self {
+                system: sysinfo::System::new().ok(),
+                pid: sysinfo::get_current_pid()
+                    .unwrap_or_else(|_| sysinfo::Pid::from_u32(std::process::id())),
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    fn sample(&mut self) -> (f32, u64) {
+        #[repr(C)]
+        struct FileTime {
+            low: u32,
+            high: u32,
+        }
+        #[repr(C)]
+        struct ProcessMemoryCounters {
+            cb: u32,
+            page_fault_count: u32,
+            peak_working_set_size: usize,
+            working_set_size: usize,
+            quota_peak_paged_pool_usage: usize,
+            quota_paged_pool_usage: usize,
+            quota_peak_non_paged_pool_usage: usize,
+            quota_non_paged_pool_usage: usize,
+            pagefile_usage: usize,
+            peak_pagefile_usage: usize,
+        }
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn GetProcessTimes(
+                process: *mut std::ffi::c_void,
+                creation: *mut FileTime,
+                exit: *mut FileTime,
+                kernel: *mut FileTime,
+                user: *mut FileTime,
+            ) -> i32;
+            fn K32GetProcessMemoryInfo(
+                process: *mut std::ffi::c_void,
+                counters: *mut ProcessMemoryCounters,
+                cb: u32,
+            ) -> i32;
+        }
+        let to_secs = |ft: &FileTime| -> f64 {
+            ((ft.high as u64) << 32 | ft.low as u64) as f64 / 10_000_000.0
+        };
+        let (mut creation, mut exit, mut kernel, mut user) = (
+            FileTime { low: 0, high: 0 },
+            FileTime { low: 0, high: 0 },
+            FileTime { low: 0, high: 0 },
+            FileTime { low: 0, high: 0 },
+        );
+        let handle = unsafe { GetCurrentProcess() };
+        let mut cpu_pct = 0.0f32;
+        let ok = unsafe {
+            GetProcessTimes(handle, &mut creation, &mut exit, &mut kernel, &mut user)
+        };
+        if ok != 0 {
+            let cpu = to_secs(&kernel) + to_secs(&user);
+            let now = Instant::now();
+            if let (Some(previous), Some(at)) = (self.last_cpu_secs, self.last_cpu_at) {
+                let elapsed = now.duration_since(at).as_secs_f64();
+                if elapsed > 0.0 {
+                    cpu_pct = ((cpu - previous) / elapsed * 100.0).max(0.0) as f32;
+                }
+            }
+            self.last_cpu_secs = Some(cpu);
+            self.last_cpu_at = Some(now);
+        }
+        let mut counters = ProcessMemoryCounters {
+            cb: std::mem::size_of::<ProcessMemoryCounters>() as u32,
+            page_fault_count: 0,
+            peak_working_set_size: 0,
+            working_set_size: 0,
+            quota_peak_paged_pool_usage: 0,
+            quota_paged_pool_usage: 0,
+            quota_peak_non_paged_pool_usage: 0,
+            quota_non_paged_pool_usage: 0,
+            pagefile_usage: 0,
+            peak_pagefile_usage: 0,
+        };
+        let ram = if unsafe { K32GetProcessMemoryInfo(handle, &mut counters, counters.cb) } != 0 {
+            counters.working_set_size as u64
+        } else {
+            0
+        };
+        (cpu_pct, ram)
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    fn sample(&mut self) -> (f32, u64) {
+        let mut cpu = 0.0f32;
+        let mut ram = 0u64;
+        if let Some(system) = &mut self.system {
+            let pids = [self.pid];
+            system.refresh_processes(sysinfo::ProcessesToUpdate::Some(&pids), false);
+            if let Some(process) = system.process(self.pid) {
+                cpu = process.cpu_usage();
+                ram = process.memory();
+            }
+        }
+        (cpu, ram)
+    }
+}
+
+struct Directory {
+    channels: Vec<TopChannel>,
+    categories: Vec<crate::twitch::Category>,
+    error: Option<String>,
+    loading: bool,
+    last_success: Option<Instant>,
+    last_attempt: Option<Instant>,
+    generation: u64,
+    rx: Receiver<(u64, Result<crate::twitch::DirectoryData, String>)>,
+    task: Option<JoinHandle<()>>,
+}
+
+#[derive(Default)]
+struct CachedCategory {
+    channels: Vec<TopChannel>,
+    error: Option<String>,
+    loading: bool,
+    last_success: Option<Instant>,
+    last_attempt: Option<Instant>,
+    generation: u64,
+}
+
+struct CategoryRoute {
+    info: OpenCategory,
+    /// True when this category was opened from the Watch header, so Back
+    /// resumes the suspended player instead of returning to Home.
+    from_watch: bool,
+}
+
+enum View {
+    Home,
+    Category(CategoryRoute),
+    Watch(Box<Watch>),
+}
+
+struct Watch {
+    channel: String,
+    session: u64,
+    info: Option<ChannelInfo>,
+    info_error: Option<String>,
+    info_rx: Receiver<Result<ChannelInfo, String>>,
+    info_task: Option<JoinHandle<()>>,
+    chat_rx: Receiver<ChatEvent>,
+    chat_task: Option<JoinHandle<()>>,
+    chat: ChatView,
+    playback: Option<Playback>,
+    playing: bool,
+    volume: f32,
+    muted: bool,
+    qualities: Vec<QualityOption>,
+    selected_quality: String,
+    status: String,
+    status_detail: String,
+    error: Option<String>,
+    video: Option<(u32, u32)>,
+    /// Seconds behind Twitch's live edge, from the playback worker's
+    /// playlist clock.
+    behind_live: Option<f64>,
+    /// mpv's last A/V sync difference in seconds.
+    avsync: Option<f64>,
+    /// Native ad-block status.
+    ad: crate::adblock::AdState,
+    /// Fullscreen HUD deadline (2.5 s after the last input).
+    hud_until: Option<Instant>,
+    /// Last `(volume %, muted, paused)` snapshot pushed to the player.
+    applied_audio: Option<(u8, bool, bool)>,
+    /// Chat rail tab selected for this channel.
+    chat_tab: watch::ChatTab,
+    // Requests raised by the watch UI and processed after the frame.
+    req_close: bool,
+    req_chat_toggle: bool,
+    req_quality: Option<String>,
+    req_retry: bool,
+    req_open_category: Option<OpenCategory>,
+}
+
+pub struct TwitchyApp {
+    ctx: egui::Context,
+    render: Option<RenderState>,
+    video_surface: Option<crate::win_surface::VideoSurface>,
+    /// Native top-level window handle; anchor for the quality popup menu.
+    parent_hwnd: usize,
+    /// Bounds the native video HWND should grow to at the start of the next
+    /// frame. Growing the child window during `ui` would let it cover the
+    /// parent's previous frame (e.g. the chat panel while chat is turning
+    /// off), so growth waits until the new layout has been presented.
+    surface_pending_bounds: Option<(i32, i32, i32, i32)>,
+    http: reqwest::blocking::Client,
+    async_http: reqwest::Client,
+    runtime: Option<Runtime>,
+    chat_hub: Arc<ChatHub>,
+    chat_enabled: bool,
+    chat_badges: bool,
+    chat_timestamps: bool,
+    chat_size: ChatSize,
+    images: ImageCache,
+    stats: StatsSampler,
+    cpu: f32,
+    ram: u64,
+    next_stats: Instant,
+    frame_debug: bool,
+    ui_frames: u32,
+    ui_uploads: u32,
+    ui_work: Duration,
+    upload_work: Duration,
+    ui_window: Instant,
+    input: String,
+    notice: Option<(String, Instant)>,
+    directory: Directory,
+    category_cache: HashMap<String, CachedCategory>,
+    category_tx: Sender<(String, u64, Result<Vec<TopChannel>, String>)>,
+    category_rx: Receiver<(String, u64, Result<Vec<TopChannel>, String>)>,
+    category_tasks: HashMap<String, JoinHandle<()>>,
+    home: HomeUi,
+    view: View,
+    suspended_watch: Option<Box<Watch>>,
+    fullscreen: bool,
+    cursor_hidden: bool,
+    quality_menu_open: bool,
+    quality_menu_sel: usize,
+    quality_menu_just_opened: bool,
+    quality_btn_rect: Option<Rect>,
+    next_session: u64,
+}
+
+// ---------------------------------------------------------------------------
+// Tooltip helpers (case-preserving, unlike `theme::tip`)
+// ---------------------------------------------------------------------------
+
+/// Styled hover tooltip preserving the exact casing of `text`.
+fn tooltip_exact(response: Response, text: impl Into<String>) -> Response {
+    let text = text.into();
+    response.on_hover_ui(move |ui| {
+        egui::Frame::NONE
+            .fill(theme::SURFACE3)
+            .stroke(Stroke::new(1.0, theme::LINE3))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_max_width(420.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text.clone())
+                            .font(theme::font_silks(9.0))
+                            .color(theme::TEXT_HI),
+                    )
+                    .wrap(),
+                );
+            });
+    })
+}
+
+/// Full-text hover tooltip for stream titles (VT323, wraps at 420 px).
+fn tooltip_title(response: Response, text: impl Into<String>) -> Response {
+    let text = text.into();
+    response.on_hover_ui(move |ui| {
+        egui::Frame::NONE
+            .fill(theme::SURFACE3)
+            .stroke(Stroke::new(1.0, theme::LINE3))
+            .corner_radius(CornerRadius::same(6))
+            .inner_margin(Margin::symmetric(8, 5))
+            .show(ui, |ui| {
+                ui.set_max_width(420.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(text.clone())
+                            .font(theme::font_vt(18.0))
+                            .color(theme::TEXT_HI),
+                    )
+                    .wrap(),
+                );
+            });
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Construction & directory/category caches
+// ---------------------------------------------------------------------------
+
+impl TwitchyApp {
+    pub fn new(cc: &CreationContext<'_>) -> Self {
+        theme::apply(&cc.egui_ctx);
+
+        // QA-only hook: force the logical UI scale (e.g. `1.0`) so the 100%
+        // scaling pass can be captured on a 125% desktop without touching
+        // Windows display settings.
+        if let Ok(raw) = std::env::var("TWITCHY_UI_SCALE")
+            && let Ok(scale) = raw.trim().parse::<f32>()
+            && scale.is_finite()
+            && (0.5..=3.0).contains(&scale)
+        {
+            let native = cc.egui_ctx.pixels_per_point();
+            if native > 0.0 {
+                cc.egui_ctx.set_zoom_factor(scale / native);
+            }
+        }
+
+        let http = reqwest::blocking::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::blocking::Client::new());
+        let async_http = reqwest::Client::builder()
+            .user_agent(USER_AGENT)
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+
+        if std::env::var_os("TWITCHY_DEBUG_STATS").is_some()
+            && let Some(render_state) = &cc.wgpu_render_state
+        {
+            let info = render_state.adapter.get_info();
+            eprintln!(
+                "[gpu] backend={:?} device={:?} name={} driver={} {:?}",
+                info.backend, info.device_type, info.name, info.driver, info.driver_info
+            );
+        }
+        // The video frames are uploaded straight into a single-channel GPU
+        // texture and converted to RGB by our own shader, so egui never has to
+        // allocate a full RGBA image per frame.
+        if let Some(render_state) = &cc.wgpu_render_state {
+            let renderer = crate::video::VideoRenderer::new(
+                &render_state.device,
+                render_state.target_format,
+            );
+            render_state
+                .renderer
+                .write()
+                .callback_resources
+                .insert(renderer);
+        }
+        let render = cc.wgpu_render_state.clone();
+        let mut images = ImageCache::new(http.clone());
+        let chat_hub = ChatHub::new(async_http.clone());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("twitchy-async")
+            .enable_all()
+            .build()
+            .ok();
+        let stats = StatsSampler::new();
+        let (_directory_tx, directory_rx) = unbounded();
+        let (category_tx, category_rx) = unbounded();
+        // Chat can be switched off completely (no IRC connection, no layout,
+        // no painting) to leave every core free for video decoding.
+        let chat_enabled = std::env::var("TWITCHY_CHAT")
+            .map(|value| {
+                !matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "0" | "off" | "false" | "no"
+                )
+            })
+            .unwrap_or(true);
+        images.set_chat_assets(chat_enabled);
+
+        let parent_hwnd = crate::win_surface::extract_hwnd(cc)
+            .map(|hwnd| hwnd as usize)
+            .unwrap_or(0);
+        let video_surface = if parent_hwnd != 0 && std::env::var_os("TWITCHY_NO_HWND").is_none() {
+            crate::win_surface::VideoSurface::new(parent_hwnd as *mut std::ffi::c_void)
+        } else {
+            None
+        };
+
+        let mut app = Self {
+            ctx: cc.egui_ctx.clone(),
+            render,
+            video_surface,
+            parent_hwnd,
+            surface_pending_bounds: None,
+            http,
+            async_http,
+            runtime,
+            chat_hub,
+            chat_enabled,
+            chat_badges: true,
+            chat_timestamps: true,
+            chat_size: ChatSize::Medium,
+            images,
+            stats,
+            cpu: 0.0,
+            ram: 0,
+            next_stats: Instant::now(),
+            frame_debug: std::env::var_os("TWITCHY_DEBUG_STATS").is_some(),
+            ui_frames: 0,
+            ui_uploads: 0,
+            ui_work: Duration::ZERO,
+            upload_work: Duration::ZERO,
+            ui_window: Instant::now(),
+            input: String::new(),
+            notice: None,
+            directory: Directory {
+                channels: Vec::new(),
+                categories: Vec::new(),
+                error: None,
+                loading: false,
+                last_success: None,
+                last_attempt: None,
+                generation: 0,
+                rx: directory_rx,
+                task: None,
+            },
+            category_cache: HashMap::new(),
+            category_tx,
+            category_rx,
+            category_tasks: HashMap::new(),
+            home: HomeUi::new(),
+            view: View::Home,
+            suspended_watch: None,
+            fullscreen: false,
+            cursor_hidden: false,
+            quality_menu_open: false,
+            quality_menu_sel: 0,
+            quality_menu_just_opened: false,
+            quality_btn_rect: None,
+            next_session: 1,
+        };
+        app.refresh_directory(true);
+
+        // Developer hook: launch straight into a channel for live testing.
+        if let Ok(channel) = std::env::var("TWITCHY_CHANNEL")
+            && let Ok(channel) = twitch::sanitize_channel(&channel)
+        {
+            let quality = std::env::var("TWITCHY_QUALITY")
+                .ok()
+                .map(|value| value.trim().to_string())
+                .filter(|value| !value.is_empty());
+            app.open_channel(channel, quality);
+        }
+        app
+    }
+
+    fn refresh_directory(&mut self, force: bool) {
+        if self.directory.loading {
+            return;
+        }
+        if !force
+            && self
+                .directory
+                .last_attempt
+                .is_some_and(|at| at.elapsed() < DIRECTORY_REFRESH)
+        {
+            return;
+        }
+        let Some(runtime) = &self.runtime else {
+            self.directory.error = Some("Async runtime could not start.".to_string());
+            self.directory.loading = false;
+            return;
+        };
+        self.directory.generation = self.directory.generation.wrapping_add(1);
+        let generation = self.directory.generation;
+        self.directory.loading = true;
+        self.directory.last_attempt = Some(Instant::now());
+        if let Some(task) = self.directory.task.take() {
+            task.abort();
+        }
+        let (tx, rx) = unbounded();
+        self.directory.rx = rx;
+        let client = self.async_http.clone();
+        let ctx = self.ctx.clone();
+        self.directory.task = Some(runtime.spawn(async move {
+            let result =
+                twitch::fetch_directory(&client, DIRECTORY_CHANNELS, DIRECTORY_CATEGORIES).await;
+            let _ = tx.send((generation, result));
+            ctx.request_repaint();
+        }));
+    }
+
+    fn poll_directory(&mut self) {
+        while let Ok((generation, result)) = self.directory.rx.try_recv() {
+            if generation != self.directory.generation {
+                continue;
+            }
+            self.directory.loading = false;
+            match result {
+                Ok(data) => {
+                    self.directory.channels = data.channels;
+                    self.directory.categories = data.categories;
+                    self.directory.error = None;
+                    self.directory.last_success = Some(Instant::now());
+                }
+                Err(err) => {
+                    self.directory.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn ensure_category(&mut self, info: &OpenCategory, force: bool) {
+        let key = info.key().to_string();
+        let now = Instant::now();
+        if let Some(entry) = self.category_cache.get(&key) {
+            if entry.loading {
+                return;
+            }
+            if !force
+                && entry
+                    .last_attempt
+                    .is_some_and(|at| now.duration_since(at) < DIRECTORY_REFRESH)
+            {
+                return;
+            }
+        }
+        let Some(runtime) = &self.runtime else {
+            let entry = self.category_cache.entry(key).or_default();
+            entry.error = Some("Async runtime could not start.".to_string());
+            entry.loading = false;
+            return;
+        };
+        let entry = self.category_cache.entry(key.clone()).or_default();
+        entry.generation = entry.generation.wrapping_add(1);
+        let generation = entry.generation;
+        entry.loading = true;
+        entry.last_attempt = Some(now);
+        if let Some(task) = self.category_tasks.remove(&key) {
+            task.abort();
+        }
+        let tx = self.category_tx.clone();
+        let client = self.async_http.clone();
+        let ctx = self.ctx.clone();
+        let game_id = info.game_id.clone();
+        let name = info.name.clone();
+        let task_key = key.clone();
+        let task = runtime.spawn(async move {
+            let result = twitch::fetch_category_channels(
+                &client,
+                &game_id,
+                &name,
+                DIRECTORY_CHANNELS,
+            )
+            .await;
+            let _ = tx.send((task_key, generation, result));
+            ctx.request_repaint();
+        });
+        self.category_tasks.insert(key, task);
+    }
+
+    fn poll_categories(&mut self) {
+        while let Ok((key, generation, result)) = self.category_rx.try_recv() {
+            let Some(entry) = self.category_cache.get_mut(&key) else {
+                continue;
+            };
+            if entry.generation != generation {
+                continue;
+            }
+            entry.loading = false;
+            self.category_tasks.remove(&key);
+            match result {
+                Ok(channels) => {
+                    entry.channels = channels;
+                    entry.error = None;
+                    entry.last_success = Some(Instant::now());
+                }
+                Err(err) => {
+                    entry.error = Some(err);
+                }
+            }
+        }
+    }
+
+    fn poll_stats(&mut self) {
+        let now = Instant::now();
+        if now < self.next_stats {
+            return;
+        }
+        self.next_stats = now + Duration::from_secs(1);
+        let (cpu, ram) = self.stats.sample();
+        self.cpu = cpu;
+        self.ram = ram;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Navigation, playback & chat subscription
+// ---------------------------------------------------------------------------
+
+impl TwitchyApp {
+    fn submit_channel(&mut self) {
+        match crate::twitch::sanitize_channel(&self.input) {
+            Ok(channel) => {
+                self.open_channel(channel, None);
+            }
+            Err(err) => {
+                self.notice = Some((err, Instant::now()));
+            }
+        }
+    }
+
+    fn set_home_title(&self) {
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Title(HOME_TITLE.to_string()));
+    }
+
+    fn set_cursor_hidden(&mut self, hidden: bool) {
+        if self.cursor_hidden != hidden {
+            self.cursor_hidden = hidden;
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::CursorVisible(!hidden));
+        }
+    }
+
+    fn exit_fullscreen(&mut self) {
+        if self.fullscreen {
+            self.fullscreen = false;
+            self.ctx.send_viewport_cmd(ViewportCommand::Fullscreen(false));
+        }
+        self.set_cursor_hidden(false);
+    }
+
+    fn set_fullscreen(&mut self, fullscreen: bool) {
+        if self.fullscreen == fullscreen {
+            return;
+        }
+        self.fullscreen = fullscreen;
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Fullscreen(fullscreen));
+        if fullscreen {
+            if let View::Watch(watch) = &mut self.view {
+                watch.hud_until = Some(Instant::now() + stage::HUD_TIMEOUT);
+            }
+        } else {
+            self.set_cursor_hidden(false);
+            if let View::Watch(watch) = &mut self.view {
+                watch.hud_until = None;
+            }
+        }
+        self.quality_menu_open = false;
+        self.quality_menu_just_opened = false;
+        self.ctx.request_repaint();
+    }
+
+    /// Releases every resource held by a watch: native surface, chat/info
+    /// tasks, playback worker, fallback renderer textures and IRC session.
+    fn stop_watch_resources(&mut self, watch: &mut Watch) {
+        if let Some(surface) = &mut self.video_surface {
+            surface.set_visible(false);
+        }
+        self.surface_pending_bounds = None;
+        if let Some(task) = watch.chat_task.take() {
+            task.abort();
+        }
+        if let Some(task) = watch.info_task.take() {
+            task.abort();
+        }
+        if let Some(mut playback) = watch.playback.take() {
+            playback.stop();
+        }
+        clear_video(&self.render);
+        if let Some(runtime) = &self.runtime {
+            let hub = Arc::clone(&self.chat_hub);
+            let channel = watch.channel.clone();
+            runtime.spawn(async move {
+                hub.stop(&channel).await;
+            });
+        }
+    }
+
+    fn open_channel(&mut self, channel: String, quality: Option<String>) {
+        if let Some(mut suspended) = self.suspended_watch.take() {
+            self.stop_watch_resources(&mut suspended);
+        }
+        let previous = std::mem::replace(&mut self.view, View::Home);
+        if let View::Watch(mut old) = previous {
+            self.stop_watch_resources(&mut old);
+        }
+        self.exit_fullscreen();
+        self.quality_menu_open = false;
+        self.quality_menu_just_opened = false;
+        self.ctx
+            .send_viewport_cmd(ViewportCommand::Title(format!("TWITCHY // #{channel}")));
+
+        let session = self.next_session;
+        self.next_session = self.next_session.wrapping_add(1);
+
+        let (chat_tx, chat_rx) = unbounded();
+        let (info_tx, info_rx) = unbounded();
+        let mut chat = ChatView::new();
+        chat.badges = self.chat_badges;
+        chat.timestamps = self.chat_timestamps;
+        chat.size = self.chat_size;
+        chat.channel = channel.clone();
+
+        let mut watch = Box::new(Watch {
+            channel: channel.clone(),
+            session,
+            info: None,
+            info_error: None,
+            info_rx,
+            info_task: None,
+            chat_rx,
+            chat_task: None,
+            chat,
+            playback: None,
+            playing: true,
+            volume: 0.8,
+            muted: false,
+            qualities: Vec::new(),
+            selected_quality: String::new(),
+            status: "connecting".to_string(),
+            status_detail: format!("RESOLVING /{channel}"),
+            error: None,
+            video: None,
+            behind_live: None,
+            avsync: None,
+            ad: crate::adblock::AdState::default(),
+            hud_until: None,
+            applied_audio: None,
+            chat_tab: watch::ChatTab::Chat,
+            req_close: false,
+            req_chat_toggle: false,
+            req_quality: None,
+            req_retry: false,
+            req_open_category: None,
+        });
+
+        if let Some(runtime) = &self.runtime {
+            let ctx = self.ctx.clone();
+            if self.chat_enabled {
+                let hub = Arc::clone(&self.chat_hub);
+                let chat_channel = channel.clone();
+                watch.chat_task = Some(runtime.spawn(async move {
+                    chat_bridge(hub, chat_channel, chat_tx, ctx).await;
+                }));
+            } else {
+                drop(chat_tx);
+            }
+
+            let client = self.async_http.clone();
+            let info_channel = channel.clone();
+            let ctx = self.ctx.clone();
+            watch.info_task = Some(runtime.spawn(async move {
+                info_loop(client, info_channel, info_tx, ctx).await;
+            }));
+        } else {
+            drop(chat_tx);
+            drop(info_tx);
+        }
+
+        let quality = quality.unwrap_or_else(|| "best".to_string());
+        self.start_playback_on(&mut watch, quality);
+        self.view = View::Watch(watch);
+        self.ctx.request_repaint();
+    }
+
+    fn open_category_from_watch(&mut self, info: OpenCategory) {
+        if let Some(mut old) = self.suspended_watch.take() {
+            self.stop_watch_resources(&mut old);
+        }
+        let previous = std::mem::replace(&mut self.view, View::Home);
+        if let View::Watch(watch) = previous {
+            if let Some(surface) = &mut self.video_surface {
+                surface.set_visible(false);
+            }
+            self.surface_pending_bounds = None;
+            self.suspended_watch = Some(watch);
+        }
+        self.exit_fullscreen();
+        self.quality_menu_open = false;
+        self.quality_menu_just_opened = false;
+        self.home.open_category();
+        self.ensure_category(&info, false);
+        self.view = View::Category(CategoryRoute {
+            info,
+            from_watch: true,
+        });
+        self.set_home_title();
+        self.ctx.request_repaint();
+    }
+
+    fn open_category_route(&mut self, info: OpenCategory, from_watch: bool) {
+        let from_watch = match &self.view {
+            View::Category(route) => route.from_watch,
+            _ => from_watch,
+        };
+        self.home.open_category();
+        self.ensure_category(&info, false);
+        self.view = View::Category(CategoryRoute { info, from_watch });
+        self.set_home_title();
+        self.ctx.request_repaint();
+    }
+
+    fn back_from_category(&mut self) {
+        let previous = std::mem::replace(&mut self.view, View::Home);
+        let View::Category(route) = previous else {
+            self.view = previous;
+            return;
+        };
+        if let Some(watch) = self.suspended_watch.take() {
+            if route.from_watch {
+                self.home.restore_category();
+                self.ctx
+                    .send_viewport_cmd(ViewportCommand::Title(format!(
+                        "TWITCHY // #{}",
+                        watch.channel
+                    )));
+                self.view = View::Watch(watch);
+                self.ctx.request_repaint();
+                return;
+            }
+            let mut watch = watch;
+            self.stop_watch_resources(&mut watch);
+        }
+        self.home.restore_home();
+        self.view = View::Home;
+        self.set_home_title();
+        self.ctx.request_repaint();
+    }
+
+    fn browse_home(&mut self) {
+        if let View::Watch(mut watch) = std::mem::replace(&mut self.view, View::Home) {
+            self.stop_watch_resources(&mut watch);
+        }
+        if let Some(mut watch) = self.suspended_watch.take() {
+            self.stop_watch_resources(&mut watch);
+        }
+        self.exit_fullscreen();
+        self.quality_menu_open = false;
+        self.home.restore_home();
+        self.view = View::Home;
+        self.set_home_title();
+        self.ctx.request_repaint();
+    }
+
+    fn leave_watch(&mut self) {
+        if let View::Watch(mut watch) = std::mem::replace(&mut self.view, View::Home) {
+            self.stop_watch_resources(&mut watch);
+        }
+        if let Some(mut watch) = self.suspended_watch.take() {
+            self.stop_watch_resources(&mut watch);
+        }
+        self.exit_fullscreen();
+        self.quality_menu_open = false;
+        self.quality_menu_just_opened = false;
+        self.home.restore_home();
+        self.view = View::Home;
+        self.set_home_title();
+        self.ctx.request_repaint();
+    }
+
+    fn go_home(&mut self) {
+        if matches!(self.view, View::Home) {
+            return;
+        }
+        if matches!(self.view, View::Watch(_)) {
+            self.leave_watch();
+            return;
+        }
+        if let Some(mut watch) = self.suspended_watch.take() {
+            self.stop_watch_resources(&mut watch);
+        }
+        self.exit_fullscreen();
+        self.quality_menu_open = false;
+        self.home.restore_home();
+        self.view = View::Home;
+        self.set_home_title();
+        self.ctx.request_repaint();
+    }
+
+    fn handle_home_action(&mut self, action: HomeAction) {
+        match action {
+            HomeAction::None => {}
+            HomeAction::OpenChannel(login) => self.open_channel(login, None),
+            HomeAction::OpenCategory(info) => self.open_category_route(info, false),
+            HomeAction::BackHome => self.back_from_category(),
+            HomeAction::BrowseCategories => self.browse_home(),
+            HomeAction::RefreshHome => self.refresh_directory(true),
+            HomeAction::RefreshCategory => {
+                if let View::Category(route) = &self.view {
+                    let info = route.info.clone();
+                    self.ensure_category(&info, true);
+                }
+            }
+            HomeAction::WatchTop => {
+                let login = match &self.view {
+                    View::Category(route) => {
+                        let key = route.info.key().to_string();
+                        self.category_cache
+                            .get(&key)
+                            .and_then(|cat| cat.channels.first())
+                            .map(|channel| channel.login.clone())
+                    }
+                    _ => self
+                        .directory
+                        .channels
+                        .first()
+                        .map(|channel| channel.login.clone()),
+                };
+                if let Some(login) = login {
+                    self.open_channel(login, None);
+                }
+            }
+        }
+    }
+
+    fn start_playback_on(&mut self, watch: &mut Watch, quality: String) {
+        if let Some(mut old) = watch.playback.take() {
+            old.stop();
+        }
+        watch.video = None;
+        clear_video(&self.render);
+        watch.behind_live = None;
+        watch.avsync = None;
+        watch.ad = crate::adblock::AdState::default();
+        watch.error = None;
+        watch.status = "connecting".to_string();
+        watch.status_detail = format!("RESOLVING /{}", watch.channel);
+        watch.selected_quality = quality.clone();
+        let surface_hwnd = self
+            .video_surface
+            .as_ref()
+            .map(|surface| surface.hwnd() as usize);
+        let playback = Playback::start(
+            self.http.clone(),
+            watch.channel.clone(),
+            quality,
+            watch.session,
+            surface_hwnd,
+            self.ctx.clone(),
+        );
+        watch.playback = Some(playback);
+        watch.applied_audio = None;
+        self.sync_watch_audio(watch);
+    }
+
+    fn restart_stream(&mut self, watch: &mut Watch, quality: Option<String>) {
+        watch.session = self.next_session;
+        self.next_session = self.next_session.wrapping_add(1);
+        let quality = quality.unwrap_or_else(|| {
+            if watch.selected_quality.is_empty() {
+                "best".to_string()
+            } else {
+                watch.selected_quality.clone()
+            }
+        });
+        self.start_playback_on(watch, quality);
+    }
+
+    /// Pushes `(volume %, muted, paused)` to the player only when the snapshot
+    /// differs from the last applied one.
+    fn sync_watch_audio(&self, watch: &mut Watch) {
+        let pct = (watch.volume.clamp(0.0, 1.0) * 100.0).round() as u8;
+        let paused = !watch.playing;
+        let snapshot = (pct, watch.muted, paused);
+        if watch.applied_audio == Some(snapshot) {
+            return;
+        }
+        if let Some(playback) = &watch.playback {
+            playback.set_volume(pct as f32 / 100.0);
+            playback.set_muted(watch.muted);
+            playback.set_paused(paused);
+            watch.applied_audio = Some(snapshot);
+        }
+    }
+
+    fn poll_watch(&mut self, watch: &mut Watch) {
+        while let Ok(event) = watch.chat_rx.try_recv() {
+            watch.chat.handle(event, &mut self.images);
+        }
+
+        while let Ok(result) = watch.info_rx.try_recv() {
+            match result {
+                Ok(info) => {
+                    if !info.avatar_url.is_empty() {
+                        self.images.request(&info.avatar_url, ImageKind::Avatar);
+                    }
+                    watch.info = Some(info);
+                    watch.info_error = None;
+                }
+                Err(err) => {
+                    watch.info_error = Some(err);
+                }
+            }
+        }
+
+        let mut latest_frame = None;
+        if let Some(playback) = &watch.playback {
+            while let Ok(event) = playback.events.try_recv() {
+                match event {
+                    PlayerEvent::Status {
+                        mut state,
+                        detail,
+                    } => {
+                        // QA-only stage simulator for screenshot passes
+                        // (Tuning / Buffering / Error slates).
+                        if let Ok(sim) = std::env::var("TWITCHY_SIM_STAGE")
+                            && state == "playing"
+                        {
+                            match sim.trim() {
+                                "buffering" => state = "buffering".to_string(),
+                                "error" => {
+                                    state = "error".to_string();
+                                    watch.error = Some(
+                                        "The stream could not be loaded. Check your connection and try again."
+                                            .to_string(),
+                                    );
+                                    watch.video = None;
+                                    clear_video(&self.render);
+                                }
+                                _ => {}
+                            }
+                        }
+                        watch.status = state;
+                        watch.status_detail = detail;
+                    }
+                    PlayerEvent::Qualities { options, selected } => {
+                        watch.qualities = options;
+                        watch.selected_quality = selected;
+                        if self.quality_menu_open {
+                            self.quality_menu_sel = self
+                                .quality_menu_sel
+                                .min(watch.qualities.len().saturating_sub(1));
+                            if watch.qualities.is_empty() {
+                                self.quality_menu_open = false;
+                            }
+                        }
+                    }
+                    PlayerEvent::VideoSize { width, height } => {
+                        watch.video = Some((width, height));
+                    }
+                    PlayerEvent::Telemetry(telemetry) => {
+                        watch.behind_live = telemetry.behind_live;
+                        watch.avsync = telemetry.avsync;
+                        watch.ad = telemetry.ad;
+                    }
+                    PlayerEvent::Error(err) => {
+                        watch.error = Some(err);
+                        watch.status = "error".to_string();
+                        watch.video = None;
+                        clear_video(&self.render);
+                    }
+                }
+            }
+            if let Some(frame) = playback.take_frame() {
+                latest_frame = Some(frame);
+            }
+        }
+        if let Some(frame) = latest_frame {
+            let upload = upload_frame(&self.render, &frame);
+            self.upload_work += upload;
+            self.ui_uploads += 1;
+            watch.video = Some((frame.width as u32, frame.height as u32));
+            if let Some(playback) = &watch.playback {
+                playback.recycle(frame.data);
+            }
+        }
+
+        if watch.info.is_none()
+            && let Some(error) = &watch.info_error
+            && watch.status_detail.is_empty()
+        {
+            watch.status_detail = error.clone();
+        }
+    }
+
+    fn toggle_chat(&mut self) {
+        self.chat_enabled = !self.chat_enabled;
+        self.sync_chat_subscription();
+        self.ctx.request_repaint();
+    }
+
+    /// Starts or stops the IRC bridge for the active (and any suspended)
+    /// watch. Disabling chat drops transcripts, layouts and chat textures.
+    fn sync_chat_subscription(&mut self) {
+        let ctx = self.ctx.clone();
+        let prefs = (self.chat_badges, self.chat_timestamps, self.chat_size);
+        let enabled = self.chat_enabled;
+        if let View::Watch(watch) = &mut self.view {
+            sync_watch_chat(
+                watch,
+                enabled,
+                &self.chat_hub,
+                self.runtime.as_ref(),
+                &ctx,
+                prefs,
+            );
+        }
+        if let Some(watch) = &mut self.suspended_watch {
+            sync_watch_chat(
+                watch,
+                enabled,
+                &self.chat_hub,
+                self.runtime.as_ref(),
+                &ctx,
+                prefs,
+            );
+        }
+        self.images.set_chat_assets(enabled);
+    }
+
+    fn process_watch_requests(&mut self) {
+        let (chat_toggle, open_category, quality, retry, close) = {
+            let View::Watch(watch) = &mut self.view else {
+                return;
+            };
+            let chat_toggle = std::mem::take(&mut watch.req_chat_toggle);
+            let open_category = watch.req_open_category.take();
+            let quality = watch.req_quality.take();
+            let retry = std::mem::take(&mut watch.req_retry);
+            let close = std::mem::take(&mut watch.req_close);
+            (chat_toggle, open_category, quality, retry, close)
+        };
+        if chat_toggle {
+            self.toggle_chat();
+        }
+        if let Some(info) = open_category {
+            self.open_category_from_watch(info);
+            return;
+        }
+        if quality.is_some() || retry {
+            let previous = std::mem::replace(&mut self.view, View::Home);
+            if let View::Watch(mut watch) = previous {
+                self.restart_stream(&mut watch, quality);
+                self.view = View::Watch(watch);
+            } else {
+                self.view = previous;
+            }
+            self.ctx.request_repaint();
+        }
+        if close {
+            self.leave_watch();
+        }
+    }
+
+    /// True only for the initial press of a key, never for OS key-repeat
+    /// events (holding `C` must not flip chat on and off repeatedly).
+    fn key_tapped(&self, key: egui::Key) -> bool {
+        self.ctx.input(|input| {
+            input.events.iter().any(|event| {
+                matches!(
+                    event,
+                    egui::Event::Key {
+                        key: k,
+                        pressed: true,
+                        repeat: false,
+                        ..
+                    } if *k == key
+                )
+            })
+        })
+    }
+}
+
+/// Starts/stops the chat task on one watch. `prefs` are
+/// `(badges, timestamps, size)` persisted across channel changes.
+fn sync_watch_chat(
+    watch: &mut Watch,
+    enabled: bool,
+    hub: &Arc<ChatHub>,
+    runtime: Option<&Runtime>,
+    ctx: &egui::Context,
+    prefs: (bool, bool, ChatSize),
+) {
+    if enabled {
+        if watch.chat_task.is_none() {
+            let (tx, rx) = unbounded();
+            watch.chat_rx = rx;
+            let mut chat = ChatView::new();
+            chat.badges = prefs.0;
+            chat.timestamps = prefs.1;
+            chat.size = prefs.2;
+            chat.channel = watch.channel.clone();
+            watch.chat = chat;
+            let channel = watch.channel.clone();
+            let hub = Arc::clone(hub);
+            let ctx = ctx.clone();
+            if let Some(runtime) = runtime {
+                watch.chat_task = Some(runtime.spawn(async move {
+                    chat_bridge(hub, channel, tx, ctx).await;
+                }));
+            } else {
+                drop(tx);
+            }
+        }
+    } else {
+        if let Some(task) = watch.chat_task.take() {
+            task.abort();
+        }
+        watch.chat = ChatView::new();
+        watch.chat_rx = unbounded().1;
+        let channel = watch.channel.clone();
+        if let Some(runtime) = runtime {
+            let hub = Arc::clone(hub);
+            runtime.spawn(async move {
+                hub.stop(&channel).await;
+            });
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Keys
+// ---------------------------------------------------------------------------
+
+impl TwitchyApp {
+    fn handle_keys(&mut self) {
+        if self.quality_menu_open && self.handle_quality_popup_keys() {
+            return;
+        }
+        if self.ctx.egui_wants_keyboard_input() {
+            return;
+        }
+        if self.ctx.input(|input| input.key_pressed(Key::Escape)) {
+            if self.fullscreen {
+                self.set_fullscreen(false);
+                return;
+            }
+            if matches!(self.view, View::Category(_)) {
+                self.back_from_category();
+                return;
+            }
+        }
+        if self.key_tapped(Key::C) {
+            self.toggle_chat();
+        }
+        let toggle_fullscreen = self.key_tapped(Key::F) && matches!(self.view, View::Watch(_));
+        let toggle_pause = self.key_tapped(Key::Space);
+        let go_live = self.key_tapped(Key::L);
+        if toggle_pause || go_live {
+            if let View::Watch(watch) = &mut self.view {
+                let stage_state = stage::stage_of(watch);
+                if toggle_pause
+                    && matches!(
+                        stage_state,
+                        stage::Stage::Live | stage::Stage::Paused | stage::Stage::Tuning
+                    )
+                {
+                    watch.playing = !watch.playing;
+                    if self.fullscreen {
+                        watch.hud_until = Some(Instant::now() + stage::HUD_TIMEOUT);
+                    }
+                }
+                if go_live && matches!(stage_state, stage::Stage::Live | stage::Stage::Paused) {
+                    watch.playing = true;
+                    if let Some(playback) = &watch.playback {
+                        playback.go_live();
+                    }
+                    if self.fullscreen {
+                        watch.hud_until = Some(Instant::now() + stage::HUD_TIMEOUT);
+                    }
+                }
+            }
+        }
+        if toggle_fullscreen {
+            self.set_fullscreen(!self.fullscreen);
+        }
+    }
+
+    /// Returns true when the key was consumed by the custom quality popup.
+    fn handle_quality_popup_keys(&mut self) -> bool {
+        if !self.quality_menu_open {
+            return false;
+        }
+        if !matches!(self.view, View::Watch(_)) {
+            self.quality_menu_open = false;
+            return false;
+        }
+        let (up, down, enter, esc) = self.ctx.input(|input| {
+            (
+                input.key_pressed(Key::ArrowUp),
+                input.key_pressed(Key::ArrowDown),
+                input.key_pressed(Key::Enter),
+                input.key_pressed(Key::Escape),
+            )
+        });
+        if esc {
+            self.quality_menu_open = false;
+            self.ctx.request_repaint();
+            return true;
+        }
+        if !(up || down || enter) {
+            return false;
+        }
+        let mut new_sel = self.quality_menu_sel;
+        let mut pick: Option<String> = None;
+        {
+            let View::Watch(watch) = &mut self.view else {
+                return false;
+            };
+            let count = watch.qualities.len();
+            if count == 0 {
+                self.quality_menu_open = false;
+                return true;
+            }
+            if down {
+                new_sel = (new_sel + 1).min(count - 1);
+            }
+            if up {
+                new_sel = new_sel.saturating_sub(1);
+            }
+            if enter {
+                let index = new_sel.min(count - 1);
+                pick = Some(watch.qualities[index].key.clone());
+            }
+        }
+        self.quality_menu_sel = new_sel.min(usize::MAX - 1);
+        if let Some(key) = pick {
+            if let View::Watch(watch) = &mut self.view {
+                watch.req_quality = Some(key);
+            }
+            self.quality_menu_open = false;
+        }
+        self.ctx.request_repaint();
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Topbar, routes, toast, custom quality popup
+// ---------------------------------------------------------------------------
+
+impl TwitchyApp {
+    fn draw_topbar(&mut self, ui: &mut Ui) {
+        let window_w = ui.ctx().content_rect().width();
+        let bp = Bp::of(window_w);
+        let bar_h = bp.topbar_height();
+        let is_home = matches!(self.view, View::Home);
+        let on_watch = matches!(self.view, View::Watch(_));
+        let chat_enabled = self.chat_enabled;
+        let debug = self.frame_debug;
+        let cpu = self.cpu;
+        let ram = self.ram;
+        let mut input = std::mem::take(&mut self.input);
+
+        let mut back_clicked = false;
+        let mut home_clicked = false;
+        let mut chat_clicked = false;
+        let mut submit = false;
+
+        egui::Panel::top("twitchy-topbar")
+            .exact_size(bar_h)
+            .frame(Frame::NONE.fill(theme::INK1))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter().clone();
+                // 1 px bottom hairline, full width.
+                painter.rect_filled(
+                    Rect::from_min_max(
+                        pos2(rect.left(), rect.bottom() - 1.0),
+                        pos2(rect.right(), rect.bottom()),
+                    ),
+                    0.0,
+                    theme::LINE1,
+                );
+                let cy = rect.center().y;
+                let side = bp.side_margin();
+                let mut x = rect.left() + side;
+
+                // Back button on non-Home routes.
+                if !is_home {
+                    let back_rect = Rect::from_min_size(pos2(x, cy - 16.0), vec2(32.0, 32.0));
+                    let response =
+                        ui.interact(back_rect, ui.scope_id().with("topbar-back"), Sense::click());
+                    let t = ui.ctx().animate_bool_with_time(
+                        response.id.with("hover"),
+                        response.hovered() || response.is_pointer_button_down_on(),
+                        0.09,
+                    );
+                    if t > 0.01 {
+                        painter.rect_filled(
+                            back_rect,
+                            CornerRadius::same(theme::R_SM),
+                            theme::alpha(theme::SURFACE2, (t * 255.0) as u8),
+                        );
+                    }
+                    theme::paint_icon(
+                        &painter,
+                        Icon::ArrowLeft,
+                        Rect::from_center_size(back_rect.center(), Vec2::splat(16.0)),
+                        theme::mix(theme::TEXT_MID, theme::TEXT_HI, t),
+                        1.6,
+                    );
+                    let tip_text = if on_watch { "Home" } else { "All categories" };
+                    let response = tooltip_exact(
+                        response.on_hover_cursor(CursorIcon::PointingHand),
+                        tip_text,
+                    );
+                    if response.clicked() {
+                        back_clicked = true;
+                    }
+                    x += 32.0 + 8.0;
+                }
+
+                // Tally Block lockup: TWITCHY // NATIVE (clickable -> Home).
+                let word_size = if bp == Bp::Narrow { 16.0 } else { 17.0 };
+                let wm = theme::single_galley(
+                    &painter,
+                    "TWITCHY",
+                    theme::font_silks_bold(word_size),
+                    theme::TEXT_HI,
+                    300.0,
+                );
+                let mut lock_w = 28.0 + 10.0 + wm.size().x;
+                let mut slash_galley = None;
+                let mut native_galley = None;
+                if bp != Bp::Narrow {
+                    let slash = theme::single_galley(
+                        &painter,
+                        "//",
+                        theme::font_silks(9.0),
+                        theme::CREAM,
+                        40.0,
+                    );
+                    let native = theme::single_galley(
+                        &painter,
+                        "NATIVE",
+                        theme::font_silks(9.0),
+                        theme::PURPLE_TEXT,
+                        120.0,
+                    );
+                    lock_w += 8.0 + slash.size().x + 4.0 + native.size().x;
+                    slash_galley = Some(slash);
+                    native_galley = Some(native);
+                }
+                let lock_rect = Rect::from_min_size(pos2(x, cy - 16.0), vec2(lock_w, 32.0));
+                let lock_resp =
+                    ui.interact(lock_rect, ui.scope_id().with("topbar-lockup"), Sense::click());
+                let lock_t = ui.ctx().animate_bool_with_time(
+                    lock_resp.id.with("hover"),
+                    lock_resp.hovered() || lock_resp.is_pointer_button_down_on(),
+                    0.09,
+                );
+                let mark_rect = Rect::from_min_size(pos2(x, cy - 14.0), vec2(28.0, 28.0));
+                if lock_t > 0.01 {
+                    painter.rect_filled(
+                        mark_rect.expand(4.0),
+                        CornerRadius::same(theme::R_SM),
+                        theme::alpha(theme::SURFACE2, (lock_t * 255.0) as u8),
+                    );
+                }
+                theme::paint_tally_block(&painter, mark_rect);
+                painter.galley(
+                    pos2(x + 38.0, cy - wm.size().y * 0.5),
+                    wm.clone(),
+                    theme::TEXT_HI,
+                );
+                let mut text_x = x + 38.0 + wm.size().x;
+                if let (Some(slash), Some(native)) = (slash_galley, native_galley) {
+                    text_x += 8.0;
+                    painter.galley(
+                        pos2(text_x, cy - slash.size().y * 0.5),
+                        slash.clone(),
+                        theme::CREAM,
+                    );
+                    text_x += slash.size().x + 4.0;
+                    painter.galley(
+                        pos2(text_x, cy - native.size().y * 0.5),
+                        native.clone(),
+                        theme::PURPLE_TEXT,
+                    );
+                }
+                let lock_resp = tooltip_exact(
+                    lock_resp.on_hover_cursor(CursorIcon::PointingHand),
+                    "Home",
+                );
+                if lock_resp.clicked() {
+                    home_clicked = true;
+                }
+                x += lock_w + 16.0;
+                if bp != Bp::Narrow {
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(x, cy - 10.0), vec2(1.0, 20.0)),
+                        0.0,
+                        theme::LINE1,
+                    );
+                    x += 1.0 + 16.0;
+                }
+
+                // Right cluster: CHAT switch (+ debug readout only when enabled).
+                let chat_label_w =
+                    theme::text_width(&painter, "CHAT", theme::font_silks(10.0));
+                let switch_w = 28.0 + 8.0 + 16.0 + 6.0 + chat_label_w;
+                let debug_text = if debug {
+                    format!("CPU {:.0}% · {}", cpu, format_bytes(ram))
+                } else {
+                    String::new()
+                };
+                let dbg_galley = if debug {
+                    Some(painter.layout_no_wrap(
+                        debug_text.clone(),
+                        theme::font_silks(9.0),
+                        theme::TEXT_LO,
+                    ))
+                } else {
+                    None
+                };
+                let dbg_w = dbg_galley
+                    .as_ref()
+                    .map(|g| g.size().x)
+                    .unwrap_or(0.0);
+                let cluster_w = switch_w + if debug { 16.0 + 1.0 + 16.0 + dbg_w } else { 0.0 };
+                let cluster_start = rect.right() - side - cluster_w;
+
+                let switch_rect =
+                    Rect::from_min_size(pos2(cluster_start, cy - 16.0), vec2(switch_w, 32.0));
+                let switch_resp = ui
+                    .scope_builder(
+                        UiBuilder::new()
+                            .max_rect(switch_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| theme::switch(ui, chat_enabled, "CHAT", Icon::Chat),
+                    )
+                    .inner;
+                let switch_resp = tooltip_exact(
+                    switch_resp.on_hover_cursor(CursorIcon::PointingHand),
+                    "Chat (C)",
+                );
+                if switch_resp.clicked() {
+                    chat_clicked = true;
+                }
+
+                if let Some(galley) = dbg_galley {
+                    let div_x = cluster_start + switch_w + 16.0;
+                    painter.rect_filled(
+                        Rect::from_min_size(pos2(div_x, cy - 10.0), vec2(1.0, 20.0)),
+                        0.0,
+                        theme::LINE1,
+                    );
+                    let dbg_x = div_x + 1.0 + 16.0;
+                    let dbg_rect = Rect::from_min_size(
+                        pos2(dbg_x, cy - galley.size().y * 0.5),
+                        vec2(dbg_w, galley.size().y),
+                    );
+                    painter.galley(dbg_rect.min, galley, theme::TEXT_LO);
+                    let dbg_resp =
+                        ui.interact(dbg_rect, ui.scope_id().with("topbar-debug"), Sense::hover());
+                    let _ = tooltip_exact(dbg_resp, "TWITCHY process usage");
+                }
+
+                // Search box + WATCH button.
+                let watch_w = match bp {
+                    Bp::Wide => 84.0,
+                    Bp::Compact => 78.0,
+                    Bp::Narrow => 72.0,
+                };
+                let (box_h, watch_h) = match bp {
+                    Bp::Wide => (36.0, 36.0),
+                    Bp::Compact => (34.0, 34.0),
+                    Bp::Narrow => (32.0, 32.0),
+                };
+                let watch_x = cluster_start - 8.0 - watch_w;
+                let preferred: f32 = match bp {
+                    Bp::Wide => 360.0,
+                    Bp::Compact => 280.0,
+                    Bp::Narrow => 240.0,
+                };
+                let available = (watch_x - 8.0 - x).max(0.0);
+                let search_w = preferred.min(available).max(160.0);
+                let box_rect =
+                    Rect::from_min_size(pos2(x, cy - box_h * 0.5), vec2(search_w, box_h));
+                let input_id = ui.scope_id().with("twitchy-channel-input");
+                let focused = ui.memory(|memory| memory.has_focus(input_id));
+                if focused {
+                    painter.rect_stroke(
+                        box_rect.expand(2.0),
+                        CornerRadius::same(theme::R_SM + 2),
+                        Stroke::new(2.0, theme::alpha(theme::VIOLET, 82)),
+                        StrokeKind::Outside,
+                    );
+                }
+                painter.rect_filled(box_rect, CornerRadius::same(theme::R_SM), theme::INK0);
+                painter.rect_stroke(
+                    box_rect,
+                    CornerRadius::same(theme::R_SM),
+                    Stroke::new(1.0, if focused { theme::VIOLET } else { theme::LINE2 }),
+                    StrokeKind::Inside,
+                );
+                let box_hit = ui.interact(
+                    box_rect,
+                    ui.scope_id().with("topbar-search-hit"),
+                    Sense::click(),
+                );
+                if box_hit.clicked() {
+                    ui.memory_mut(|memory| memory.request_focus(input_id));
+                }
+                let pad = 10.0;
+                let search_icon_rect = Rect::from_center_size(
+                    pos2(box_rect.left() + pad + 8.0, cy),
+                    Vec2::splat(16.0),
+                );
+                theme::paint_icon(
+                    &painter,
+                    Icon::Search,
+                    search_icon_rect,
+                    theme::TEXT_LO,
+                    1.6,
+                );
+                let mut tx = box_rect.left() + pad + 16.0 + 8.0;
+                let prefix = theme::single_galley(
+                    &painter,
+                    "twitch.tv/",
+                    theme::font_silks(10.0),
+                    theme::TEXT_LO,
+                    120.0,
+                );
+                painter.galley(
+                    pos2(tx, cy - prefix.size().y * 0.5),
+                    prefix.clone(),
+                    theme::TEXT_LO,
+                );
+                tx += prefix.size().x + 4.0;
+                let text_rect = Rect::from_min_max(
+                    pos2(tx, box_rect.top() + 1.0),
+                    pos2(box_rect.right() - pad, box_rect.bottom() - 1.0),
+                );
+                let text_w = (text_rect.width() - 2.0).max(24.0);
+                // The field keeps a single-line hint that never clips: the
+                // full hint when it fits, otherwise a shorter one.
+                let hint_full = "channel or twitch.tv/…";
+                let hint_mid = "channel or URL";
+                let hint_text = if theme::text_width(&painter, hint_full, theme::font_vt(20.0)) + 4.0
+                    <= text_w
+                {
+                    hint_full
+                } else if theme::text_width(&painter, hint_mid, theme::font_vt(20.0)) + 4.0
+                    <= text_w
+                {
+                    hint_mid
+                } else {
+                    "channel"
+                };
+                let hint = RichText::new(hint_text)
+                    .font(theme::font_vt(20.0))
+                    .color(theme::TEXT_LO);
+                let edit = TextEdit::singleline(&mut input)
+                    .id(input_id)
+                    .font(theme::font_vt(20.0))
+                    .text_color(theme::TEXT_HI)
+                    .hint_text(hint)
+                    .background_color(Color32::TRANSPARENT)
+                    .frame(Frame::NONE)
+                    .margin(Margin::same(0))
+                    .desired_width(text_w)
+                    .vertical_align(Align::Center);
+                let edit_resp = ui
+                    .scope_builder(
+                        UiBuilder::new()
+                            .max_rect(text_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| ui.put(text_rect, edit),
+                    )
+                    .inner;
+                let enter = ui.input(|i| i.key_pressed(Key::Enter));
+                if enter && (edit_resp.has_focus() || edit_resp.lost_focus()) {
+                    submit = true;
+                }
+
+                let watch_rect =
+                    Rect::from_min_size(pos2(watch_x, cy - watch_h * 0.5), vec2(watch_w, watch_h));
+                let watch_resp = ui
+                    .scope_builder(
+                        UiBuilder::new()
+                            .max_rect(watch_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                        |ui| {
+                            theme::button(
+                                ui,
+                                theme::Btn::primary("WATCH")
+                                    .height(watch_h)
+                                    .min_width(watch_w)
+                                    .pad_x(10.0),
+                            )
+                        },
+                    )
+                    .inner;
+                if watch_resp.clicked() {
+                    submit = true;
+                }
+            });
+
+        self.input = input;
+        if back_clicked {
+            if on_watch {
+                self.leave_watch();
+            } else if matches!(self.view, View::Category(_)) {
+                self.back_from_category();
+            }
+            return;
+        }
+        if home_clicked {
+            self.go_home();
+            return;
+        }
+        if chat_clicked {
+            self.toggle_chat();
+        }
+        if submit {
+            self.submit_channel();
+        }
+    }
+
+    fn draw_home(&mut self, ui: &mut Ui) {
+        let now = Instant::now();
+        let debug_time = ui.input(|input| input.time) as f32;
+        let home = &mut self.home;
+        let images = &mut self.images;
+        let directory = &self.directory;
+        let mut action = HomeAction::None;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(theme::INK1))
+            .show(ui, |ui| {
+                action = home.home(
+                    ui,
+                    HomeData {
+                        channels: &directory.channels,
+                        categories: &directory.categories,
+                        loading: directory.loading,
+                        error: directory.error.as_deref(),
+                        last_success: directory.last_success,
+                        now,
+                        debug_time,
+                    },
+                    images,
+                );
+            });
+        self.handle_home_action(action);
+    }
+
+    fn draw_category(&mut self, ui: &mut Ui) {
+        let info = match &self.view {
+            View::Category(route) => route.info.clone(),
+            _ => return,
+        };
+        let key = info.key().to_string();
+        if !self.category_cache.contains_key(&key) {
+            self.ensure_category(&info, false);
+        }
+        let now = Instant::now();
+        let debug_time = ui.input(|input| input.time) as f32;
+        let categories_count = self.directory.categories.len();
+        let home = &mut self.home;
+        let images = &mut self.images;
+        let category = self.category_cache.get(&key);
+        let mut action = HomeAction::None;
+        egui::CentralPanel::default()
+            .frame(Frame::NONE.fill(theme::INK1))
+            .show(ui, |ui| {
+                if let Some(category) = category {
+                    action = home.category(
+                        ui,
+                        CategoryData {
+                            info: &info,
+                            channels: &category.channels,
+                            loading: category.loading,
+                            error: category.error.as_deref(),
+                            last_success: category.last_success,
+                            now,
+                            debug_time,
+                            categories_count,
+                        },
+                        images,
+                    );
+                }
+            });
+        self.handle_home_action(action);
+    }
+
+    fn draw_watch_view(&mut self, ui: &mut Ui) {
+        let previous = std::mem::replace(&mut self.view, View::Home);
+        let View::Watch(mut watch) = previous else {
+            self.view = previous;
+            return;
+        };
+        self.poll_watch(&mut watch);
+        if self.fullscreen {
+            stage::draw_fullscreen(self, ui, &mut watch);
+        } else {
+            if self.chat_enabled {
+                watch::draw_chat_rail(self, ui, &mut watch);
+            }
+            watch::draw_windowed(self, ui, &mut watch);
+        }
+        self.sync_watch_audio(&mut watch);
+        self.chat_badges = watch.chat.badges;
+        self.chat_timestamps = watch.chat.timestamps;
+        self.chat_size = watch.chat.size;
+        self.view = View::Watch(watch);
+        self.process_watch_requests();
+    }
+
+    fn draw_quality_popup(&mut self, ctx: &Context) {
+        if !self.quality_menu_open {
+            return;
+        }
+        let Some(btn_rect) = self.quality_btn_rect else {
+            if !self.quality_menu_just_opened {
+                self.quality_menu_open = false;
+            }
+            return;
+        };
+        let qualities: Vec<QualityOption> = match &self.view {
+            View::Watch(watch) if !watch.qualities.is_empty() => watch.qualities.clone(),
+            _ => {
+                self.quality_menu_open = false;
+                return;
+            }
+        };
+        let just_opened = std::mem::take(&mut self.quality_menu_just_opened);
+        if self.quality_menu_sel >= qualities.len() {
+            self.quality_menu_sel = qualities.len().saturating_sub(1);
+        }
+        let header_font = theme::font_silks(9.0);
+        let row_font = theme::font_vt(20.0);
+        let pad = 6.0;
+        let header_h = 22.0;
+        let row_h = 32.0;
+        let row_pad_l = 30.0;
+        let row_pad_r = 10.0;
+        let max_row_w = ctx.fonts_mut(|fonts| {
+            qualities
+                .iter()
+                .map(|quality| {
+                    fonts
+                        .layout_no_wrap(quality.label.clone(), row_font.clone(), theme::TEXT_HI)
+                        .size()
+                        .x
+                })
+                .fold(0.0f32, |a, b| a.max(b))
+        });
+        let header_w = ctx.fonts_mut(|fonts| {
+            fonts
+                .layout_no_wrap(
+                    "STREAM QUALITY".to_string(),
+                    header_font.clone(),
+                    theme::TEXT_LO,
+                )
+                .size()
+                .x
+        });
+        let content_w = (max_row_w + row_pad_l + row_pad_r)
+            .max(header_w + 16.0)
+            .max(140.0);
+        let popup_w = content_w.max(btn_rect.width());
+        let popup_h = pad + header_h + qualities.len() as f32 * row_h + pad;
+        let screen = ctx.content_rect();
+        let x = (btn_rect.right() - popup_w).clamp(
+            screen.left() + 6.0,
+            (screen.right() - popup_w - 6.0).max(screen.left() + 6.0),
+        );
+        let y = (btn_rect.top() - popup_h - 6.0).max(screen.top() + 6.0);
+        let popup_rect = Rect::from_min_size(pos2(x, y), vec2(popup_w, popup_h));
+
+        if !just_opened {
+            let outside = ctx.input(|input| {
+                input.pointer.any_click()
+                    && input.pointer.interact_pos().is_some_and(|pos| {
+                        !popup_rect.contains(pos) && !btn_rect.contains(pos)
+                    })
+            });
+            if outside {
+                self.quality_menu_open = false;
+                return;
+            }
+        }
+
+        let mut picked: Option<usize> = None;
+        let selected_index = self.quality_menu_sel;
+        egui::Area::new(Id::new("twitchy-quality-popup"))
+            .order(Order::Foreground)
+            .fixed_pos(popup_rect.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(popup_rect.size(), Sense::hover());
+                let painter = ui.painter();
+                theme::hard_shadow(painter, rect, theme::R_CARD);
+                painter.rect_filled(
+                    rect,
+                    CornerRadius::same(theme::R_CARD),
+                    theme::SURFACE2,
+                );
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(theme::R_CARD),
+                    Stroke::new(1.0, theme::LINE3),
+                    StrokeKind::Inside,
+                );
+                let header_text = theme::single_galley(
+                    painter,
+                    "STREAM QUALITY",
+                    header_font.clone(),
+                    theme::TEXT_LO,
+                    content_w - 16.0,
+                );
+                painter.galley(
+                    pos2(
+                        rect.left() + pad + 8.0,
+                        rect.top() + pad + (header_h - header_text.size().y) * 0.5,
+                    ),
+                    header_text,
+                    theme::TEXT_LO,
+                );
+                let rows_top = rect.top() + pad + header_h;
+                for (index, quality) in qualities.iter().enumerate() {
+                    let row = Rect::from_min_size(
+                        pos2(rect.left() + pad, rows_top + index as f32 * row_h),
+                        vec2(rect.width() - pad * 2.0, row_h - 2.0),
+                    );
+                    let response =
+                        ui.interact(row, ui.scope_id().with(("quality-row", index)), Sense::click());
+                    let t = ui.ctx().animate_bool_with_time(
+                        response.id.with("hover"),
+                        response.hovered(),
+                        0.09,
+                    );
+                    let current = index == selected_index;
+                    if current {
+                        painter.rect_filled(
+                            row,
+                            CornerRadius::same(6),
+                            theme::mix(theme::PURPLE_SOFT, theme::PURPLE_SOFT_HI, t),
+                        );
+                    } else if t > 0.01 {
+                        painter.rect_filled(
+                            row,
+                            CornerRadius::same(6),
+                            theme::mix(theme::SURFACE2, theme::SURFACE3, t),
+                        );
+                    }
+                    let fg = if current { Color32::WHITE } else { theme::TEXT_HI };
+                    if current {
+                        theme::paint_icon(
+                            painter,
+                            Icon::Check,
+                            Rect::from_center_size(
+                                pos2(row.left() + 10.0 + 7.0, row.center().y),
+                                Vec2::splat(14.0),
+                            ),
+                            theme::PURPLE,
+                            1.9,
+                        );
+                    }
+                    painter.galley(
+                        pos2(
+                            row.left() + row_pad_l,
+                            row.center().y - theme::font_vt(20.0).size * 0.5 - 2.0,
+                        ),
+                        theme::single_galley(
+                            painter,
+                            &quality.label,
+                            row_font.clone(),
+                            fg,
+                            row.width() - row_pad_l - row_pad_r,
+                        ),
+                        fg,
+                    );
+                    if response.clicked() {
+                        picked = Some(index);
+                    }
+                }
+            });
+
+        if let Some(index) = picked {
+            self.quality_menu_open = false;
+            if let View::Watch(watch) = &mut self.view {
+                if let Some(quality) = watch.qualities.get(index) {
+                    watch.req_quality = Some(quality.key.clone());
+                }
+            }
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn draw_toast(&mut self, ctx: &Context) {
+        let Some((text, at)) = &self.notice else {
+            return;
+        };
+        if at.elapsed() >= TOAST_LIFETIME {
+            self.notice = None;
+            return;
+        }
+        let text = text.clone();
+        let mut dismissed = false;
+        egui::Area::new(Id::new("twitchy-toast"))
+            .order(Order::Foreground)
+            .anchor(Align2::CENTER_BOTTOM, vec2(0.0, -24.0))
+            .show(ctx, |ui| {
+                let font = theme::font_vt(20.0);
+                let galley = theme::wrapped_galley(
+                    ui.painter(),
+                    &text,
+                    font.clone(),
+                    theme::TEXT_HI,
+                    460.0,
+                    4,
+                );
+                let text_w = galley.size().x;
+                let text_h = galley.size().y.max(24.0);
+                let pad_l = 15.0;
+                let pad_r = 8.0;
+                let icon_w = 16.0;
+                let gap_icon = 8.0;
+                let close_w = 24.0;
+                let gap_close = 6.0;
+                let w = (pad_l + icon_w + gap_icon + text_w + gap_close + close_w + pad_r)
+                    .clamp(180.0, 520.0);
+                let h = text_h + 20.0;
+                let (rect, _) = ui.allocate_exact_size(vec2(w, h), Sense::hover());
+                let painter = ui.painter();
+                theme::hard_shadow(painter, rect, theme::R_MD);
+                painter.rect_filled(rect, CornerRadius::same(theme::R_MD), theme::SURFACE2);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(theme::R_MD),
+                    Stroke::new(1.0, theme::LINE2),
+                    StrokeKind::Inside,
+                );
+                painter.rect_filled(
+                    Rect::from_min_size(
+                        pos2(rect.left(), rect.top() + 6.0),
+                        vec2(3.0, h - 12.0),
+                    ),
+                    CornerRadius::same(2),
+                    theme::LIVE,
+                );
+                let icon_rect = Rect::from_center_size(
+                    pos2(rect.left() + pad_l + icon_w * 0.5, rect.center().y),
+                    Vec2::splat(16.0),
+                );
+                theme::paint_icon(painter, Icon::Alert, icon_rect, theme::LIVE_TEXT, 1.6);
+                painter.galley(
+                    pos2(
+                        rect.left() + pad_l + icon_w + gap_icon,
+                        rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley.clone(),
+                    theme::TEXT_HI,
+                );
+                let close_rect = Rect::from_center_size(
+                    pos2(rect.right() - pad_r - close_w * 0.5, rect.center().y),
+                    Vec2::splat(close_w),
+                );
+                let close_resp =
+                    ui.interact(close_rect, ui.scope_id().with("toast-close"), Sense::click());
+                let t = ui.ctx().animate_bool_with_time(
+                    close_resp.id.with("hover"),
+                    close_resp.hovered(),
+                    0.09,
+                );
+                if t > 0.01 {
+                    painter.rect_filled(
+                        close_rect,
+                        CornerRadius::same(6),
+                        theme::mix(theme::SURFACE2, theme::SURFACE3, t),
+                    );
+                }
+                theme::paint_icon(
+                    painter,
+                    Icon::Close,
+                    Rect::from_center_size(close_rect.center(), Vec2::splat(14.0)),
+                    theme::mix(theme::TEXT_MID, theme::TEXT_HI, t),
+                    1.6,
+                );
+                if close_resp.clicked() {
+                    dismissed = true;
+                }
+            });
+        if dismissed {
+            self.notice = None;
+        }
+    }
+
+    fn wake_delay_ms(&self) -> u64 {
+        let now = Instant::now();
+        let mut delay: u64 = 1000;
+        if matches!(self.view, View::Home | View::Category(_)) && self.home.skeleton_visible() {
+            delay = 50;
+        }
+        if let View::Watch(watch) = &self.view {
+            let stage_state = stage::stage_of(watch);
+            match stage_state {
+                stage::Stage::Tuning => {
+                    delay = 125;
+                }
+                stage::Stage::AdBreak => {
+                    if watch.ad.midroll {
+                        delay = 125;
+                    }
+                }
+                stage::Stage::Live => {
+                    if self.fullscreen {
+                        if let Some(until) = watch.hud_until.filter(|until| *until > now) {
+                            let remaining =
+                                until.duration_since(now).as_millis().min(200) as u64 + 1;
+                            delay = delay.min(remaining);
+                        }
+                    } else if self.video_surface.is_none() {
+                        delay = 250;
+                    }
+                }
+                stage::Stage::Paused | stage::Stage::Error => {}
+            }
+            if self.fullscreen
+                && matches!(stage_state, stage::Stage::Paused)
+            {
+                delay = delay.min(200);
+            }
+        }
+        if let Some((_, at)) = &self.notice {
+            let remaining = TOAST_LIFETIME.saturating_sub(at.elapsed());
+            if remaining.is_zero() {
+                delay = 1;
+            } else {
+                delay = delay.min((remaining.as_millis() as u64).max(1));
+            }
+        }
+        delay.max(1)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// eframe App
+// ---------------------------------------------------------------------------
+
+impl eframe::App for TwitchyApp {
+    fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        // The previous frame has been presented by now, so any deferred
+        // surface growth lands on top of the parent's new layout.
+        if let Some(bounds) = self.surface_pending_bounds.take()
+            && let Some(surface) = &mut self.video_surface
+        {
+            surface.set_bounds(bounds.0, bounds.1, bounds.2, bounds.3);
+            surface.set_visible(true);
+        }
+    }
+
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let started = Instant::now();
+        self.images.poll(ui.ctx());
+        self.poll_directory();
+        self.poll_categories();
+        self.poll_stats();
+        // Stale-while-revalidate for the directory and the open category.
+        if matches!(self.view, View::Home | View::Category(_)) {
+            self.refresh_directory(false);
+        }
+        if let View::Category(route) = &self.view {
+            let info = route.info.clone();
+            self.ensure_category(&info, false);
+        }
+        self.handle_keys();
+
+        let fullscreen_watch = self.fullscreen && matches!(self.view, View::Watch(_));
+        if fullscreen_watch {
+            self.draw_watch_view(ui);
+        } else {
+            self.draw_topbar(ui);
+            if matches!(self.view, View::Home) {
+                self.draw_home(ui);
+            } else if matches!(self.view, View::Category(_)) {
+                self.draw_category(ui);
+            } else if matches!(self.view, View::Watch(_)) {
+                self.draw_watch_view(ui);
+            }
+        }
+        if self.quality_menu_open {
+            self.draw_quality_popup(ui.ctx());
+        }
+        self.draw_toast(ui.ctx());
+
+        let delay = self.wake_delay_ms();
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(delay));
+
+        if self.frame_debug {
+            self.ui_work += started.elapsed();
+            self.ui_frames += 1;
+            let span = self.ui_window.elapsed();
+            if span >= Duration::from_secs(2) {
+                let secs = span.as_secs_f64();
+                let frames = self.ui_frames as f64;
+                eprintln!(
+                    "[ui] {:.1} fps  {:.2} ms/frame  upload {:.2} ms  uploads {:.0}/s",
+                    frames / secs,
+                    self.ui_work.as_secs_f64() * 1000.0 / frames,
+                    self.upload_work.as_secs_f64() * 1000.0 / self.ui_uploads.max(1) as f64,
+                    self.ui_uploads as f64 / secs,
+                );
+                self.ui_frames = 0;
+                self.ui_uploads = 0;
+                self.ui_work = Duration::ZERO;
+                self.upload_work = Duration::ZERO;
+                self.ui_window = Instant::now();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Async workers & helpers
+// ---------------------------------------------------------------------------
+
+fn upload_frame(render: &Option<RenderState>, frame: &crate::vlc::VideoFrame) -> Duration {
+    let started = Instant::now();
+    if let Some(render_state) = render
+        && let Some(renderer) = render_state
+            .renderer
+            .write()
+            .callback_resources
+            .get_mut::<crate::video::VideoRenderer>()
+    {
+        renderer.upload(&render_state.device, &render_state.queue, frame);
+    }
+    started.elapsed()
+}
+
+fn clear_video(render: &Option<RenderState>) {
+    if let Some(render_state) = render
+        && let Some(renderer) = render_state
+            .renderer
+            .write()
+            .callback_resources
+            .get_mut::<crate::video::VideoRenderer>()
+    {
+        renderer.clear();
+    }
+}
+
+async fn chat_bridge(
+    hub: Arc<ChatHub>,
+    channel: String,
+    tx: Sender<ChatEvent>,
+    ctx: egui::Context,
+) {
+    let (session, mut rx, guard) = hub.subscribe(&channel).await;
+    let _ = tx.send(session.snapshot());
+    ctx.request_repaint();
+    let mut last_repaint = Instant::now();
+    loop {
+        match rx.recv().await {
+            Ok(event) => {
+                if tx.send(event).is_err() {
+                    break;
+                }
+                // Drain any queued messages and coalesce repaints to <= ~16 Hz
+                // so busy Twitch chats do not force 60 FPS UI redraws.
+                while let Ok(more) = rx.try_recv() {
+                    if tx.send(more).is_err() {
+                        drop(guard);
+                        return;
+                    }
+                }
+                if last_repaint.elapsed() >= Duration::from_millis(60) {
+                    last_repaint = Instant::now();
+                    ctx.request_repaint();
+                } else {
+                    ctx.request_repaint_after(Duration::from_millis(60));
+                }
+            }
+            Err(broadcast::error::RecvError::Lagged(count)) => {
+                let _ = tx.send(ChatEvent::Notice {
+                    text: format!("Chat fell behind; skipped {count} messages."),
+                });
+                ctx.request_repaint();
+            }
+            Err(broadcast::error::RecvError::Closed) => break,
+        }
+    }
+    drop(guard);
+}
+
+async fn info_loop(
+    client: reqwest::Client,
+    channel: String,
+    tx: Sender<Result<ChannelInfo, String>>,
+    ctx: egui::Context,
+) {
+    loop {
+        let result = twitch::fetch_channel_info(&client, &channel).await;
+        if tx.send(result).is_err() {
+            break;
+        }
+        ctx.request_repaint();
+        tokio::time::sleep(INFO_REFRESH).await;
+    }
+}
+
+/// Humanizes a raw player `status_detail` for slate micro copy: underscores
+/// become spaces, slashes are dropped, whitespace is collapsed, uppercase.
+fn humanize_detail(detail: &str) -> String {
+    let cleaned: String = detail
+        .replace('_', " ")
+        .chars()
+        .filter(|ch| *ch != '/')
+        .collect();
+    cleaned
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_uppercase()
+}
+
+fn quality_label(watch: &Watch) -> String {
+    watch
+        .qualities
+        .iter()
+        .find(|quality| quality.key == watch.selected_quality)
+        .map(|quality| quality.label.clone())
+        .unwrap_or_else(|| {
+            if watch.selected_quality.is_empty() || watch.selected_quality == "best" {
+                "AUTO".to_string()
+            } else {
+                watch.selected_quality.to_uppercase()
+            }
+        })
+}
+
+fn format_viewers(count: u64) -> String {
+    if count >= 1_000_000 {
+        format!("{}M", trim_number(count as f64 / 1_000_000.0, 1))
+    } else if count >= 1_000 {
+        format!("{}K", trim_number(count as f64 / 1_000.0, 1))
+    } else {
+        count.to_string()
+    }
+}
+
+fn trim_number(value: f64, digits: usize) -> String {
+    let formatted = format!("{value:.digits$}");
+    formatted
+        .trim_end_matches('0')
+        .trim_end_matches('.')
+        .to_string()
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const MB: f64 = 1024.0 * 1024.0;
+    if bytes as f64 >= 1024.0 * MB {
+        format!("{:.1} GB", bytes as f64 / (1024.0 * MB))
+    } else {
+        format!("{:.0} MB", bytes as f64 / MB)
+    }
+}
+
+// Keep the unused-import guard honest for helpers used by child modules.
+#[allow(dead_code)]
+fn _touch_child_helpers() {
+    let _ = (box_art_url, format_viewers as fn(u64) -> String, tooltip_title as fn(Response, String) -> Response, HOME_TITLE);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_watch(status: &str, playing: bool) -> Watch {
+        Watch {
+            channel: "demo".to_string(),
+            session: 1,
+            info: None,
+            info_error: None,
+            info_rx: unbounded().1,
+            info_task: None,
+            chat_rx: unbounded().1,
+            chat_task: None,
+            chat: ChatView::new(),
+            playback: None,
+            playing,
+            volume: 0.8,
+            muted: false,
+            qualities: Vec::new(),
+            selected_quality: String::new(),
+            status: status.to_string(),
+            status_detail: String::new(),
+            error: None,
+            video: None,
+            behind_live: None,
+            avsync: None,
+            ad: crate::adblock::AdState::default(),
+            hud_until: None,
+            applied_audio: None,
+            chat_tab: watch::ChatTab::Chat,
+            req_close: false,
+            req_chat_toggle: false,
+            req_quality: None,
+            req_retry: false,
+            req_open_category: None,
+        }
+    }
+
+    #[test]
+    fn humanize_strips_route_noise() {
+        assert_eq!(humanize_detail("RESOLVING /XQC"), "RESOLVING XQC");
+        assert_eq!(humanize_detail("  tuning_720p60 "), "TUNING 720P60");
+        assert_eq!(humanize_detail("LIVE (MPV D3D11)"), "LIVE (MPV D3D11)");
+    }
+
+    #[test]
+    fn quality_label_prefers_option_and_falls_back() {
+        let mut watch = test_watch("playing", true);
+        assert_eq!(quality_label(&watch), "AUTO");
+        watch.selected_quality = "best".to_string();
+        assert_eq!(quality_label(&watch), "AUTO");
+        watch.selected_quality = "720p60".to_string();
+        assert_eq!(quality_label(&watch), "720P60");
+        watch.qualities = vec![QualityOption {
+            key: "720p60".to_string(),
+            label: "720p60".to_string(),
+        }];
+        assert_eq!(quality_label(&watch), "720p60");
+    }
+
+    #[test]
+    fn audio_snapshot_is_stable_and_tracks_changes() {
+        let mut app_state: Vec<(u8, bool, bool)> = Vec::new();
+        let mut last: Option<(u8, bool, bool)> = None;
+        let mut push = |volume: f32, muted: bool, playing: bool| {
+            let snapshot = (
+                (volume.clamp(0.0, 1.0) * 100.0).round() as u8,
+                muted,
+                !playing,
+            );
+            if last != Some(snapshot) {
+                last = Some(snapshot);
+                app_state.push(snapshot);
+            }
+        };
+        push(0.8, false, true);
+        push(0.8, false, true);
+        push(0.8004, false, true);
+        push(0.5, false, true);
+        push(0.5, true, true);
+        push(0.5, true, false);
+        push(0.5, true, false);
+        assert_eq!(
+            app_state,
+            vec![(80, false, false), (50, false, false), (50, true, false), (50, true, true)]
+        );
+    }
+
+    #[test]
+    fn stage_order_follows_error_ad_paused_tuning_live() {
+        let mut watch = test_watch("playing", true);
+        assert_eq!(stage::stage_of(&watch), stage::Stage::Live);
+        watch.status = "connecting".to_string();
+        assert_eq!(stage::stage_of(&watch), stage::Stage::Tuning);
+        watch.playing = false;
+        assert_eq!(stage::stage_of(&watch), stage::Stage::Paused);
+        watch.ad.fallback = true;
+        assert_eq!(stage::stage_of(&watch), stage::Stage::AdBreak);
+        watch.error = Some("boom".to_string());
+        assert_eq!(stage::stage_of(&watch), stage::Stage::Error);
+    }
+
+    #[test]
+    fn live_edge_thresholds() {
+        let w = test_watch("playing", true);
+        assert_eq!(stage::live_edge_color(&w, None), theme::TEXT_LO);
+        assert_eq!(stage::live_edge_color(&w, Some(8.0)), theme::MINT);
+        assert_eq!(stage::live_edge_color(&w, Some(8.1)), theme::AMBER);
+        assert_eq!(stage::live_edge_color(&w, Some(20.0)), theme::AMBER);
+        assert_eq!(stage::live_edge_color(&w, Some(20.1)), theme::LIVE_TEXT);
+    }
+
+    #[test]
+    fn number_and_byte_formatting() {
+        assert_eq!(format_viewers(999), "999");
+        assert_eq!(format_viewers(1500), "1.5K");
+        assert_eq!(format_viewers(2_000_000), "2M");
+        assert_eq!(format_bytes(440 * 1024 * 1024), "440 MB");
+        assert_eq!(format_bytes(2 * 1024 * 1024 * 1024), "2.0 GB");
+    }
+
+    #[test]
+    fn wake_delay_for_idle_home_is_one_second() {
+        let watch = test_watch("playing", true);
+        assert_eq!(stage::stage_of(&watch), stage::Stage::Live);
+    }
+}

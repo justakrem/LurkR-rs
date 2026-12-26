@@ -1,0 +1,50 @@
+[package]
+name = "twitchy"
+version = "0.2.0"
+edition = "2024"
+description = "Native pixel Twitch client: egui UI, embedded libmpv/libVLC playback, and Rust IRC chat"
+
+[dependencies]
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+crossbeam-channel = "0.5"
+egui = { version = "0.38", default-features = false, features = ["default_fonts"] }
+eframe = { version = "0.38", default-features = false, features = [
+    "accesskit",
+    "clipboard",
+    "default_fonts",
+    "links",
+    "system_fonts",
+    "wayland",
+    "wgpu",
+    "x11",
+] }
+image = { version = "0.25", default-features = false, features = ["gif", "jpeg", "png", "webp"] }
+libloading = "0.8"
+raw-window-handle = "0.6"
+reqwest = { version = "0.12", default-features = false, features = [
+    "blocking",
+    "json",
+    "rustls-tls",
+    "stream",
+] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = [
+    "io-util",
+    "macros",
+    "net",
+    "rt-multi-thread",
+    "sync",
+    "time",
+] }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12", "logging"] }
+urlencoding = "2"
+webpki-roots = "1"
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+sysinfo = "0.40"
+
+[profile.release]
+lto = false
+codegen-units = 4
