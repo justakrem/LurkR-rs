@@ -610,6 +610,7 @@ pub enum Icon {
     Antenna,
     ChatWait,
     Check,
+    Settings,
 }
 
 fn arc(center: Pos2, radius: f32, start: f32, end: f32, steps: usize) -> Vec<Pos2> {
@@ -791,6 +792,19 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32, str
         }
         Icon::Check => {
             poly(&[p(5.0, 12.5), p(10.0, 17.5), p(19.0, 7.0)]);
+        }
+        Icon::Settings => {
+            // Crisp gear: outer ring with 8 radial teeth + inner axle ring.
+            let center = p(12.0, 12.0);
+            painter.circle_stroke(center, 6.2 * unit, s);
+            painter.circle_stroke(center, 2.7 * unit, s);
+            for i in 0..8 {
+                let ang = (i as f32) * std::f32::consts::FRAC_PI_4;
+                let (sin, cos) = ang.sin_cos();
+                let inner = pos2(center.x + cos * 6.4 * unit, center.y + sin * 6.4 * unit);
+                let outer = pos2(center.x + cos * 9.8 * unit, center.y + sin * 9.8 * unit);
+                round_seg(inner, outer);
+            }
         }
         Icon::Clock => {
             painter.circle_stroke(p(12.0, 12.0), 8.5 * unit, s);

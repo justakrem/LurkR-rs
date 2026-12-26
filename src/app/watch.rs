@@ -1233,7 +1233,11 @@ pub(super) fn draw_pod_contents(
     } else {
         play_resp
     };
-    let play_resp = tooltip_exact(play_resp, play_tip);
+    let play_resp = if spec.fullscreen {
+        play_resp
+    } else {
+        super::tooltip_below(play_resp, play_tip)
+    };
     if play_resp.clicked() && play_enabled {
         watch.playing = !watch.playing;
         if app.fullscreen {
@@ -1320,7 +1324,11 @@ pub(super) fn draw_pod_contents(
     } else {
         mute_resp
     };
-    let mute_resp = tooltip_exact(mute_resp, mute_tip);
+    let mute_resp = if spec.fullscreen {
+        mute_resp
+    } else {
+        super::tooltip_below(mute_resp, mute_tip)
+    };
     if mute_resp.clicked() && mute_enabled {
         watch.muted = !watch.muted;
     }
@@ -1405,7 +1413,11 @@ pub(super) fn draw_pod_contents(
     } else {
         q_resp
     };
-    let q_resp = tooltip_exact(q_resp, q_tip);
+    let q_resp = if spec.fullscreen {
+        q_resp
+    } else {
+        super::tooltip_below(q_resp, q_tip)
+    };
     if q_resp.clicked() && quality_enabled {
         let selected_idx = watch
             .qualities
@@ -1527,7 +1539,11 @@ pub(super) fn draw_pod_contents(
     } else {
         l_resp
     };
-    let l_resp = tooltip_exact(l_resp, "Jump to live edge (L)");
+    let l_resp = if spec.fullscreen {
+        l_resp
+    } else {
+        super::tooltip_below(l_resp, "Jump to live edge (L)")
+    };
     if l_resp.clicked() && live_enabled {
         watch.playing = true;
         if let Some(playback) = &watch.playback {
@@ -1595,7 +1611,11 @@ pub(super) fn draw_pod_contents(
         "Fullscreen (F)"
     };
     let f_resp = f_resp.on_hover_cursor(CursorIcon::PointingHand);
-    let f_resp = tooltip_exact(f_resp, full_tip);
+    let f_resp = if spec.fullscreen {
+        f_resp
+    } else {
+        super::tooltip_below(f_resp, full_tip)
+    };
     if f_resp.clicked() {
         app.set_fullscreen(!app.fullscreen);
     }

@@ -2,6 +2,7 @@
 //! wiring, topbar, quality popup, toasts and everything that is not a watch
 //! panel (those live in `app/watch.rs` and `app/stage.rs`).
 
+mod settings;
 mod stage;
 mod watch;
 
@@ -198,10 +199,17 @@ struct CategoryRoute {
     from_watch: bool,
 }
 
+enum SettingsPrev {
+    Home,
+    Category(CategoryRoute),
+    Watch,
+}
+
 enum View {
     Home,
     Category(CategoryRoute),
     Watch(Box<Watch>),
+    Settings(SettingsPrev),
 }
 
 struct Watch {
@@ -264,6 +272,9 @@ pub struct TwitchyApp {
     chat_badges: bool,
     chat_timestamps: bool,
     chat_size: ChatSize,
+    default_quality: String,
+    default_muted: bool,
+    auto_refresh: bool,
     images: ImageCache,
     stats: StatsSampler,
     cpu: f32,
@@ -319,6 +330,67 @@ fn tooltip_exact(response: Response, text: impl Into<String>) -> Response {
                 );
             });
     })
+}
+
+/// Styled hover tooltip anchored strictly **below** `response.rect` (clamped
+/// inside the viewport). Used for the controls pod so tooltips never drift
+/// upward behind the native video child HWND.
+fn tooltip_below(response: Response, text: impl Into<String>) -> Response {
+    let text = text.into();
+    let ctx = response.ctx.clone();
+    let since_id = response.id.with("tip-below-since");
+    if response.hovered() {
+        let now = ctx.input(|i| i.time);
+        let delay = ctx.global_style().interaction.tooltip_delay as f64;
+        let since = ctx.data_mut(|d| {
+            let val = *d.get_temp_mut_or(since_id, now);
+            val
+        });
+        let elapsed = now - since;
+        if elapsed < delay {
+            ctx.request_repaint_after(Duration::from_secs_f64((delay - elapsed).max(0.01)));
+        } else {
+            let font = theme::font_silks(9.0);
+            let galley =
+                ctx.fonts_mut(|f| f.layout_no_wrap(text.clone(), font.clone(), theme::TEXT_HI));
+            let pad_x = 8.0;
+            let pad_y = 5.0;
+            let tip_w = galley.size().x + pad_x * 2.0;
+            let tip_h = galley.size().y + pad_y * 2.0;
+            let screen = ctx.content_rect();
+            let x = (response.rect.center().x - tip_w * 0.5).clamp(
+                screen.left() + 8.0,
+                (screen.right() - tip_w - 8.0).max(screen.left() + 8.0),
+            );
+            let y = response.rect.bottom() + 6.0;
+            if y + tip_h <= screen.bottom() - 2.0 {
+                egui::Area::new(response.id.with("tip-below"))
+                    .order(Order::Tooltip)
+                    .interactable(false)
+                    .fixed_pos(pos2(x, y))
+                    .show(&ctx, |ui| {
+                        egui::Frame::NONE
+                            .fill(theme::SURFACE3)
+                            .stroke(Stroke::new(1.0, theme::LINE3))
+                            .corner_radius(CornerRadius::same(6))
+                            .inner_margin(Margin::symmetric(pad_x as i8, pad_y as i8))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(text.clone())
+                                            .font(font.clone())
+                                            .color(theme::TEXT_HI),
+                                    )
+                                    .selectable(false),
+                                );
+                            });
+                    });
+            }
+        }
+    } else {
+        ctx.data_mut(|d| d.remove_temp::<f64>(since_id));
+    }
+    response
 }
 
 /// Full-text hover tooltip for stream titles (VT323, wraps at 420 px).
@@ -445,6 +517,9 @@ impl TwitchyApp {
             chat_badges: true,
             chat_timestamps: true,
             chat_size: ChatSize::Medium,
+            default_quality: "best".to_string(),
+            default_muted: false,
+            auto_refresh: true,
             images,
             stats,
             cpu: 0.0,
@@ -762,7 +837,7 @@ impl TwitchyApp {
             playback: None,
             playing: true,
             volume: 0.8,
-            muted: false,
+            muted: self.default_muted,
             qualities: Vec::new(),
             selected_quality: String::new(),
             status: "connecting".to_string(),
@@ -805,7 +880,7 @@ impl TwitchyApp {
             drop(info_tx);
         }
 
-        let quality = quality.unwrap_or_else(|| "best".to_string());
+        let quality = quality.unwrap_or_else(|| self.default_quality.clone());
         self.start_playback_on(&mut watch, quality);
         self.view = View::Watch(watch);
         self.ctx.request_repaint();
@@ -1121,9 +1196,86 @@ impl TwitchyApp {
         }
     }
 
+    fn open_settings(&mut self) {
+        if matches!(self.view, View::Settings(_)) {
+            self.back_from_settings();
+            return;
+        }
+        let previous = std::mem::replace(&mut self.view, View::Home);
+        let prev = match previous {
+            View::Home => SettingsPrev::Home,
+            View::Category(route) => SettingsPrev::Category(route),
+            View::Watch(watch) => {
+                if let Some(surface) = &mut self.video_surface {
+                    surface.set_visible(false);
+                }
+                self.surface_pending_bounds = None;
+                self.suspended_watch = Some(watch);
+                SettingsPrev::Watch
+            }
+            View::Settings(prev) => prev,
+        };
+        self.exit_fullscreen();
+        self.quality_menu_open = false;
+        self.quality_menu_just_opened = false;
+        self.view = View::Settings(prev);
+        self.set_home_title();
+        self.ctx.request_repaint();
+    }
+
+    fn back_from_settings(&mut self) {
+        let previous = std::mem::replace(&mut self.view, View::Home);
+        let View::Settings(prev) = previous else {
+            self.view = previous;
+            return;
+        };
+        match prev {
+            SettingsPrev::Home => {
+                self.home.restore_home();
+                self.view = View::Home;
+                self.set_home_title();
+            }
+            SettingsPrev::Category(route) => {
+                self.view = View::Category(route);
+                self.set_home_title();
+            }
+            SettingsPrev::Watch => {
+                if let Some(watch) = self.suspended_watch.take() {
+                    self.ctx
+                        .send_viewport_cmd(ViewportCommand::Title(format!(
+                            "TWITCHY // #{}",
+                            watch.channel
+                        )));
+                    self.view = View::Watch(watch);
+                } else {
+                    self.home.restore_home();
+                    self.view = View::Home;
+                    self.set_home_title();
+                }
+            }
+        }
+        self.ctx.request_repaint();
+    }
+
     fn toggle_chat(&mut self) {
         self.chat_enabled = !self.chat_enabled;
         self.sync_chat_subscription();
+        self.ctx.request_repaint();
+    }
+
+    /// Propagates live chat display preferences (`badges`, `timestamps`, `size`)
+    /// to active and suspended watch views.
+    fn apply_chat_prefs(&mut self) {
+        if let View::Watch(watch) = &mut self.view {
+            watch.chat.badges = self.chat_badges;
+            watch.chat.timestamps = self.chat_timestamps;
+            watch.chat.size = self.chat_size;
+        }
+        if let Some(watch) = &mut self.suspended_watch {
+            watch.chat.badges = self.chat_badges;
+            watch.chat.timestamps = self.chat_timestamps;
+            watch.chat.size = self.chat_size;
+        }
         self.ctx.request_repaint();
     }
 
@@ -1277,6 +1429,10 @@ impl TwitchyApp {
                 self.back_from_category();
                 return;
             }
+            if matches!(self.view, View::Settings(_)) {
+                self.back_from_settings();
+                return;
+            }
         }
         if self.key_tapped(Key::C) {
             self.toggle_chat();
@@ -1384,6 +1540,7 @@ impl TwitchyApp {
         let bar_h = bp.topbar_height();
         let is_home = matches!(self.view, View::Home);
         let on_watch = matches!(self.view, View::Watch(_));
+        let on_settings = matches!(self.view, View::Settings(_));
         let chat_enabled = self.chat_enabled;
         let debug = self.frame_debug;
         let cpu = self.cpu;
@@ -1393,6 +1550,7 @@ impl TwitchyApp {
         let mut back_clicked = false;
         let mut home_clicked = false;
         let mut chat_clicked = false;
+        let mut settings_clicked = false;
         let mut submit = false;
 
         egui::Panel::top("twitchy-topbar")
@@ -1438,7 +1596,13 @@ impl TwitchyApp {
                         theme::mix(theme::TEXT_MID, theme::TEXT_HI, t),
                         1.6,
                     );
-                    let tip_text = if on_watch { "Home" } else { "All categories" };
+                    let tip_text = if on_watch {
+                        "Home"
+                    } else if on_settings {
+                        "Back"
+                    } else {
+                        "All categories"
+                    };
                     let response = tooltip_exact(
                         response.on_hover_cursor(CursorIcon::PointingHand),
                         tip_text,
@@ -1556,7 +1720,12 @@ impl TwitchyApp {
                     .as_ref()
                     .map(|g| g.size().x)
                     .unwrap_or(0.0);
-                let cluster_w = switch_w + if debug { 16.0 + 1.0 + 16.0 + dbg_w } else { 0.0 };
+                let settings_btn_w = 32.0;
+                let settings_gap = 8.0;
+                let cluster_w = switch_w
+                    + settings_gap
+                    + settings_btn_w
+                    + if debug { 16.0 + 1.0 + 16.0 + dbg_w } else { 0.0 };
                 let cluster_start = rect.right() - side - cluster_w;
 
                 let switch_rect =
@@ -1577,8 +1746,57 @@ impl TwitchyApp {
                     chat_clicked = true;
                 }
 
+                let gear_x = cluster_start + switch_w + settings_gap;
+                let gear_rect =
+                    Rect::from_min_size(pos2(gear_x, cy - 16.0), vec2(settings_btn_w, 32.0));
+                let gear_resp =
+                    ui.interact(gear_rect, ui.scope_id().with("topbar-settings"), Sense::click());
+                let gear_t = ui.ctx().animate_bool_with_time(
+                    gear_resp.id.with("hover"),
+                    gear_resp.hovered() || gear_resp.is_pointer_button_down_on(),
+                    0.09,
+                );
+                if on_settings {
+                    painter.rect_filled(
+                        gear_rect,
+                        CornerRadius::same(theme::R_SM),
+                        theme::PURPLE_SOFT,
+                    );
+                    painter.rect_stroke(
+                        gear_rect,
+                        CornerRadius::same(theme::R_SM),
+                        Stroke::new(1.0, theme::VIOLET),
+                        StrokeKind::Inside,
+                    );
+                } else if gear_t > 0.01 {
+                    painter.rect_filled(
+                        gear_rect,
+                        CornerRadius::same(theme::R_SM),
+                        theme::alpha(theme::SURFACE2, (gear_t * 255.0) as u8),
+                    );
+                }
+                let gear_color = if on_settings {
+                    theme::PURPLE_TEXT_HI
+                } else {
+                    theme::mix(theme::TEXT_MID, theme::TEXT_HI, gear_t)
+                };
+                theme::paint_icon(
+                    &painter,
+                    Icon::Settings,
+                    Rect::from_center_size(gear_rect.center(), Vec2::splat(16.0)),
+                    gear_color,
+                    1.6,
+                );
+                let gear_resp = tooltip_exact(
+                    gear_resp.on_hover_cursor(CursorIcon::PointingHand),
+                    "Settings",
+                );
+                if gear_resp.clicked() {
+                    settings_clicked = true;
+                }
+
                 if let Some(galley) = dbg_galley {
-                    let div_x = cluster_start + switch_w + 16.0;
+                    let div_x = gear_x + settings_btn_w + 16.0;
                     painter.rect_filled(
                         Rect::from_min_size(pos2(div_x, cy - 10.0), vec2(1.0, 20.0)),
                         0.0,
@@ -1742,6 +1960,8 @@ impl TwitchyApp {
                 self.leave_watch();
             } else if matches!(self.view, View::Category(_)) {
                 self.back_from_category();
+            } else if matches!(self.view, View::Settings(_)) {
+                self.back_from_settings();
             }
             return;
         }
@@ -1751,6 +1971,10 @@ impl TwitchyApp {
         }
         if chat_clicked {
             self.toggle_chat();
+        }
+        if settings_clicked {
+            self.open_settings();
+            return;
         }
         if submit {
             self.submit_channel();
@@ -2197,12 +2421,14 @@ impl eframe::App for TwitchyApp {
         self.poll_categories();
         self.poll_stats();
         // Stale-while-revalidate for the directory and the open category.
-        if matches!(self.view, View::Home | View::Category(_)) {
+        if self.auto_refresh && matches!(self.view, View::Home | View::Category(_)) {
             self.refresh_directory(false);
         }
         if let View::Category(route) = &self.view {
             let info = route.info.clone();
-            self.ensure_category(&info, false);
+            if self.auto_refresh {
+                self.ensure_category(&info, false);
+            }
         }
         self.handle_keys();
 
@@ -2217,6 +2443,8 @@ impl eframe::App for TwitchyApp {
                 self.draw_category(ui);
             } else if matches!(self.view, View::Watch(_)) {
                 self.draw_watch_view(ui);
+            } else if matches!(self.view, View::Settings(_)) {
+                self.draw_settings(ui);
             }
         }
         if self.quality_menu_open {
