@@ -242,9 +242,18 @@ fn telemetry(
             None => eprintln!("[delay] tp={time_pos:?} no baseline"),
         }
     }
+    let video_bps = get_prop_f64(api, handle, "video-bitrate").filter(|v| v.is_finite() && *v > 0.0);
+    let audio_bps = get_prop_f64(api, handle, "audio-bitrate").filter(|v| v.is_finite() && *v > 0.0);
+    let bitrate_kbps = match (video_bps, audio_bps) {
+        (Some(v), Some(a)) => Some((v + a) / 1000.0),
+        (Some(v), None) => Some(v / 1000.0),
+        (None, Some(a)) => Some(a / 1000.0),
+        (None, None) => None,
+    };
     Telemetry {
         behind_live,
         avsync: get_prop_f64(api, handle, "avsync"),
+        bitrate_kbps,
         ad: watcher.state().clone(),
     }
 }
@@ -349,8 +358,9 @@ pub fn run(
     set_opt(&api, handle.raw, "audio-display", "no");
     set_opt(&api, handle.raw, "ytdl", "no");
     set_opt(&api, handle.raw, "cache", "yes");
-    set_opt(&api, handle.raw, "demuxer-max-bytes", "8MiB");
-    set_opt(&api, handle.raw, "demuxer-readahead-secs", "4");
+    set_opt(&api, handle.raw, "demuxer-max-bytes", "4MiB");
+    set_opt(&api, handle.raw, "demuxer-max-back-bytes", "0");
+    set_opt(&api, handle.raw, "demuxer-readahead-secs", "3");
     set_opt(&api, handle.raw, "vd-lavc-threads", "2");
     // Let mpv drop late video frames in the VO instead of building an A/V
     // backlog, while audio stays the sync master.

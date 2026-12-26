@@ -494,8 +494,19 @@ fn draw_info_tab(painter: &egui::Painter, body: Rect, watch: &Watch, app: &Lurkr
     } else {
         "SOFTWARE FALLBACK"
     };
-    let rows: [(&str, String, Color32); 4] = [
+    let bitrate = match watch.bitrate_kbps {
+        Some(kbps) if kbps.is_finite() && kbps > 0.0 => {
+            if kbps >= 1000.0 {
+                format!("{:.2} Mbps", kbps / 1000.0)
+            } else {
+                format!("{kbps:.0} kbps")
+            }
+        }
+        _ => "—".to_string(),
+    };
+    let rows: [(&str, String, Color32); 5] = [
         ("QUALITY", quality, theme::TEXT_MID),
+        ("BITRATE", bitrate, theme::TEXT_MID),
         ("AD-BLOCK", ad.value.to_string(), ad.value_color),
         ("LIVE EDGE", stage::format_live_edge(watch.behind_live), edge_color),
         ("SURFACE", surface_mode.to_string(), theme::TEXT_MID),
@@ -931,25 +942,26 @@ pub fn draw_windowed(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
             let painter = ui.painter().clone();
             painter.rect_filled(col, CornerRadius::ZERO, theme::INK1);
 
-            let side = if compact { 12.0 } else { 20.0 };
-            let (top_pad, bottom_pad) = if compact { (10.0, 10.0) } else { (12.0, 14.0) };
-            let header_h = if compact { 54.0 } else { 68.0 };
-            let strip_h = if compact { 18.0 } else { 22.0 };
-            let gap = if compact { 6.0 } else { 8.0 };
-            let deck_pad = if compact { 6.0 } else { 8.0 };
-            let deck_gap = if compact { 6.0 } else { 8.0 };
-            let pod_h = if compact { 44.0 } else { 48.0 };
+            let side = if compact { 6.0 } else { 10.0 };
+            let (top_pad, bottom_pad) = if compact { (6.0, 6.0) } else { (6.0, 8.0) };
+            let header_h = if compact { 50.0 } else { 58.0 };
+            let strip_h = if compact { 16.0 } else { 18.0 };
+            let gap = 4.0;
+            let deck_pad = 4.0;
+            let deck_gap = 4.0;
+            let pod_h = if compact { 40.0 } else { 42.0 };
 
             let col_w = col.width();
             let col_inner_w = (col_w - side * 2.0).max(100.0);
             let avail_h = (col.height() - top_pad - bottom_pad).max(160.0);
-            let deck_h = (avail_h - (header_h + gap + strip_h + gap)).max(160.0);
+            let max_deck_h = (avail_h - (header_h + gap + strip_h + gap)).max(160.0);
             let max_stage_w = (col_inner_w - 2.0 * deck_pad).max(100.0);
-            let stage_h_by_deck = (deck_h - 2.0 * deck_pad - deck_gap - pod_h).max(1.0);
+            let stage_h_by_deck = (max_deck_h - 2.0 * deck_pad - deck_gap - pod_h).max(1.0);
             let stage_h_by_width = max_stage_w * 9.0 / 16.0;
             let stage_h = stage_h_by_deck.min(stage_h_by_width);
             let stage_w = stage_h * 16.0 / 9.0;
             let deck_w = stage_w + 2.0 * deck_pad;
+            let deck_h = stage_h + 2.0 * deck_pad + deck_gap + pod_h;
             let block_x = col.left() + (col_w - deck_w) * 0.5;
             let top = col.top() + top_pad;
 

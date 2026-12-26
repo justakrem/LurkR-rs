@@ -238,6 +238,8 @@ struct Watch {
     behind_live: Option<f64>,
     /// mpv's last A/V sync difference in seconds.
     avsync: Option<f64>,
+    /// Last reported stream bitrate in kbps (video + audio).
+    bitrate_kbps: Option<f64>,
     /// Native ad-block status.
     ad: crate::adblock::AdState,
     /// Fullscreen HUD deadline (2.5 s after the last input).
@@ -853,6 +855,7 @@ impl LurkrApp {
             video: None,
             behind_live: None,
             avsync: None,
+            bitrate_kbps: None,
             ad: crate::adblock::AdState::default(),
             hud_until: None,
             applied_audio: None,
@@ -973,11 +976,15 @@ impl LurkrApp {
     }
 
     fn leave_watch(&mut self) {
-        if let View::Watch(mut watch) = std::mem::replace(&mut self.view, View::Home) {
-            self.stop_watch_resources(&mut watch);
-        }
-        if let Some(mut watch) = self.suspended_watch.take() {
-            self.stop_watch_resources(&mut watch);
+        if let View::Watch(watch) = std::mem::replace(&mut self.view, View::Home) {
+            if let Some(mut old) = self.suspended_watch.take() {
+                self.stop_watch_resources(&mut old);
+            }
+            if let Some(surface) = &mut self.video_surface {
+                surface.set_visible(false);
+            }
+            self.surface_pending_bounds = None;
+            self.suspended_watch = Some(watch);
         }
         self.exit_fullscreen();
         self.quality_menu_open = false;
@@ -996,15 +1003,235 @@ impl LurkrApp {
             self.leave_watch();
             return;
         }
-        if let Some(mut watch) = self.suspended_watch.take() {
-            self.stop_watch_resources(&mut watch);
-        }
         self.exit_fullscreen();
         self.quality_menu_open = false;
         self.home.restore_home();
         self.view = View::Home;
         self.set_home_title();
         self.ctx.request_repaint();
+    }
+
+    fn expand_miniplayer(&mut self) {
+        if let Some(watch) = self.suspended_watch.take() {
+            self.ctx
+                .send_viewport_cmd(ViewportCommand::Title(format!(
+                    "LURKR // #{}",
+                    watch.channel
+                )));
+            self.view = View::Watch(watch);
+            self.ctx.request_repaint();
+        }
+    }
+
+    fn close_miniplayer(&mut self) {
+        if let Some(mut watch) = self.suspended_watch.take() {
+            self.stop_watch_resources(&mut watch);
+        }
+        self.surface_pending_bounds = None;
+        self.ctx.request_repaint();
+    }
+
+    fn draw_miniplayer(&mut self, ui: &mut Ui) {
+        if self.suspended_watch.is_none() {
+            return;
+        }
+        let mut watch = self.suspended_watch.take().unwrap();
+        self.poll_watch(&mut watch);
+        self.sync_watch_audio(&mut watch);
+
+        let mut expand = false;
+        let mut close = false;
+        let mut toggle_play = false;
+        let mut toggle_mute = false;
+
+        let bar_h = 80.0;
+        let video_h: f32 = 64.0;
+        let video_w = (video_h * 16.0 / 9.0).round();
+
+        egui::Panel::bottom("lurkr-miniplayer")
+            .exact_size(bar_h)
+            .frame(Frame::NONE.fill(theme::DECK0))
+            .show(ui, |ui| {
+                let rect = ui.max_rect();
+                let painter = ui.painter().clone();
+                // 1 px top border.
+                painter.rect_filled(
+                    Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 1.0)),
+                    0.0,
+                    theme::LINE2,
+                );
+
+                let cy = rect.center().y;
+                let video_rect = Rect::from_min_size(
+                    pos2(rect.left() + 12.0, cy - video_h * 0.5),
+                    vec2(video_w, video_h),
+                );
+                painter.rect_filled(video_rect, CornerRadius::ZERO, theme::INK0);
+                painter.rect_stroke(
+                    video_rect.expand(1.0),
+                    CornerRadius::ZERO,
+                    Stroke::new(1.0, theme::LINE2),
+                    StrokeKind::Outside,
+                );
+
+                // Position the native video HWND inside the miniplayer well.
+                let stage_state = stage::stage_of(&watch);
+                if stage_state == stage::Stage::Live {
+                    if let Some(surface) = &mut self.video_surface {
+                        let ppp = ui.ctx().pixels_per_point();
+                        let x = (video_rect.left() * ppp).round() as i32;
+                        let y = (video_rect.top() * ppp).round() as i32;
+                        let w = (video_rect.width() * ppp).round().max(1.0) as i32;
+                        let h = (video_rect.height() * ppp).round().max(1.0) as i32;
+                        surface.set_bounds(x, y, w, h);
+                        surface.set_visible(true);
+                    }
+                } else if let Some(surface) = &mut self.video_surface {
+                    surface.set_visible(false);
+                }
+
+                // Right-side controls cluster.
+                let btn = 32.0;
+                let gap = 6.0;
+                let right_pad = 14.0;
+                let close_rect = Rect::from_center_size(
+                    pos2(rect.right() - right_pad - btn * 0.5, cy),
+                    Vec2::splat(btn),
+                );
+                let expand_rect = Rect::from_center_size(
+                    pos2(close_rect.left() - gap - btn * 0.5, cy),
+                    Vec2::splat(btn),
+                );
+                let mute_rect = Rect::from_center_size(
+                    pos2(expand_rect.left() - gap - btn * 0.5, cy),
+                    Vec2::splat(btn),
+                );
+                let play_rect = Rect::from_center_size(
+                    pos2(mute_rect.left() - gap - btn * 0.5, cy),
+                    Vec2::splat(btn),
+                );
+
+                // Center info (clickable to expand).
+                let text_left = video_rect.right() + 14.0;
+                let text_right = play_rect.left() - 12.0;
+                let info_rect = Rect::from_min_max(
+                    pos2(text_left, rect.top() + 8.0),
+                    pos2(text_right.max(text_left + 40.0), rect.bottom() - 8.0),
+                );
+                let info_resp = ui
+                    .interact(info_rect, ui.scope_id().with("mini-info"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if info_resp.clicked() {
+                    expand = true;
+                }
+                let text_w = info_rect.width().max(40.0);
+                let display_name = watch
+                    .info
+                    .as_ref()
+                    .map(|i| i.display_name.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&watch.channel);
+                let name_color = if info_resp.hovered() {
+                    theme::PURPLE_TEXT_HI
+                } else {
+                    theme::TEXT_HI
+                };
+                painter.circle_filled(pos2(text_left + 4.0, cy - 11.0), 3.5, theme::LIVE);
+                let ng = theme::single_galley(
+                    &painter,
+                    display_name,
+                    theme::font_vt(21.0),
+                    name_color,
+                    (text_w - 14.0).max(20.0),
+                );
+                painter.galley(pos2(text_left + 14.0, cy - 22.0), ng, name_color);
+                let sub = watch
+                    .info
+                    .as_ref()
+                    .map(|i| i.title.as_str())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(if watch.playing { "Live · click to expand" } else { "Paused · click to expand" });
+                let sg = theme::single_galley(
+                    &painter,
+                    sub,
+                    theme::font_vt(17.0),
+                    theme::TEXT_LO,
+                    text_w,
+                );
+                painter.galley(pos2(text_left, cy + 2.0), sg, theme::TEXT_LO);
+
+                let mini_btn = |ui: &mut Ui, id: &str, r: Rect, icon: Icon, active: bool, tip: &str| -> bool {
+                    let resp = ui
+                        .interact(r, ui.scope_id().with(id), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let hov = resp.hovered();
+                    let fill = if active {
+                        theme::PURPLE_SOFT
+                    } else if hov {
+                        theme::SURFACE2
+                    } else {
+                        theme::SURFACE1
+                    };
+                    let border = if active {
+                        theme::VIOLET
+                    } else if hov {
+                        theme::LINE3
+                    } else {
+                        theme::LINE2
+                    };
+                    let p = ui.painter();
+                    p.rect_filled(r, CornerRadius::same(theme::R_SM), fill);
+                    p.rect_stroke(r, CornerRadius::same(theme::R_SM), Stroke::new(1.0, border), StrokeKind::Inside);
+                    theme::paint_icon(
+                        p,
+                        icon,
+                        Rect::from_center_size(r.center(), Vec2::splat(15.0)),
+                        if active || hov { theme::TEXT_HI } else { theme::TEXT_MID },
+                        1.6,
+                    );
+                    tooltip_exact(resp, tip).clicked()
+                };
+
+                if mini_btn(
+                    ui,
+                    "mini-play",
+                    play_rect,
+                    if watch.playing { Icon::Pause } else { Icon::Play },
+                    !watch.playing,
+                    if watch.playing { "Pause" } else { "Play" },
+                ) {
+                    toggle_play = true;
+                }
+                if mini_btn(
+                    ui,
+                    "mini-mute",
+                    mute_rect,
+                    if watch.muted { Icon::VolumeMute } else { Icon::VolumeOn },
+                    watch.muted,
+                    if watch.muted { "Unmute" } else { "Mute" },
+                ) {
+                    toggle_mute = true;
+                }
+                if mini_btn(ui, "mini-expand", expand_rect, Icon::Fullscreen, false, "Expand player") {
+                    expand = true;
+                }
+                if mini_btn(ui, "mini-close", close_rect, Icon::Close, false, "Close miniplayer") {
+                    close = true;
+                }
+            });
+
+        if toggle_play {
+            watch.playing = !watch.playing;
+        }
+        if toggle_mute {
+            watch.muted = !watch.muted;
+        }
+        self.suspended_watch = Some(watch);
+        if close {
+            self.close_miniplayer();
+        } else if expand {
+            self.expand_miniplayer();
+        }
     }
 
     fn handle_home_action(&mut self, action: HomeAction) {
@@ -1051,6 +1278,7 @@ impl LurkrApp {
         clear_video(&self.render);
         watch.behind_live = None;
         watch.avsync = None;
+        watch.bitrate_kbps = None;
         watch.ad = crate::adblock::AdState::default();
         watch.error = None;
         watch.status = "connecting".to_string();
@@ -1171,6 +1399,7 @@ impl LurkrApp {
                     PlayerEvent::Telemetry(telemetry) => {
                         watch.behind_live = telemetry.behind_live;
                         watch.avsync = telemetry.avsync;
+                        watch.bitrate_kbps = telemetry.bitrate_kbps;
                         watch.ad = telemetry.ad;
                     }
                     PlayerEvent::Error(err) => {
@@ -2515,6 +2744,9 @@ impl eframe::App for LurkrApp {
             self.draw_watch_view(ui);
         } else {
             self.draw_topbar(ui);
+            if !matches!(self.view, View::Watch(_)) && self.suspended_watch.is_some() {
+                self.draw_miniplayer(ui);
+            }
             if self.sidebar_open {
                 let now = Instant::now();
                 let due = self
@@ -2778,6 +3010,7 @@ mod tests {
             video: None,
             behind_live: None,
             avsync: None,
+            bitrate_kbps: None,
             ad: crate::adblock::AdState::default(),
             hud_until: None,
             applied_audio: None,

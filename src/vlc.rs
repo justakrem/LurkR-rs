@@ -39,6 +39,8 @@ pub struct Telemetry {
     pub behind_live: Option<f64>,
     /// Player A/V sync difference in seconds (mpv `avsync`), if available.
     pub avsync: Option<f64>,
+    /// Current stream bitrate in kbps (video + audio), if reported by player.
+    pub bitrate_kbps: Option<f64>,
     /// Native ad-block state.
     pub ad: crate::adblock::AdState,
 }
@@ -704,6 +706,7 @@ fn run(
         Telemetry {
             behind_live,
             avsync: None,
+            bitrate_kbps: None,
             ad: watcher.state().clone(),
         }
     };

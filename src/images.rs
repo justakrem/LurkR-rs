@@ -14,7 +14,7 @@ const WORKERS: usize = 3;
 /// avatars). Oldest photos are evicted first; the working set of one route is
 /// well under this, so eviction only recycles memory left behind by earlier
 /// categories and directories.
-const MAX_PHOTO_TEXTURES: usize = 140;
+const MAX_PHOTO_TEXTURES: usize = 48;
 const MAX_FAILED: usize = 512;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,12 +29,12 @@ pub enum ImageKind {
 impl ImageKind {
     fn max_size(self) -> [u32; 2] {
         match self {
-            // Thumbnails serve the hero spotlight (800×450) and the 480×270
-            // up-next / grid slots; smaller sources are never upscaled.
-            Self::Thumbnail => [800, 450],
+            // Thumbnails serve the hero spotlight and grid slots; keeping the
+            // cap tight cuts decoded RGBA memory without visible softness.
+            Self::Thumbnail => [640, 360],
             // Twitch box art is a 3:4 portrait.
-            Self::Category => [285, 380],
-            Self::Avatar => [144, 144],
+            Self::Category => [225, 300],
+            Self::Avatar => [96, 96],
             Self::Badge => [40, 40],
             Self::Emote => [112, 112],
         }
