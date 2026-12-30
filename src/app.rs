@@ -24,7 +24,8 @@ use egui::{
     Order, Rect, Response, RichText, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
     ViewportCommand, pos2, vec2,
 };
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
+use std::ffi::c_void;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::runtime::Runtime;
@@ -277,6 +278,7 @@ pub struct LurkrApp {
     chat_size: ChatSize,
     default_quality: String,
     default_muted: bool,
+    low_latency: bool,
     auto_refresh: bool,
     sidebar_open: bool,
     sidebar_next_refresh: Option<Instant>,
@@ -287,6 +289,23 @@ pub struct LurkrApp {
     ram: u64,
     next_stats: Instant,
     frame_debug: bool,
+    /// Persisted OAuth token for sending chat (`chat:edit` + `chat:read`).
+    oauth_token: String,
+    /// Twitch login that owns `oauth_token` (sent as IRC NICK).
+    oauth_username: String,
+    /// Client ID that issued `oauth_token` (from the Chatterino login code).
+    oauth_client_id: String,
+    /// OAuth login dialog is open (waiting for the user to paste a login code).
+    oauth_dialog_open: bool,
+    oauth_input: String,
+    /// Validation error shown in the login dialog.
+    oauth_error: String,
+    /// Chat composer input (typed but not yet sent).
+    chat_composer: String,
+    /// Outgoing message queue for rate limiting (FIFO).
+    send_queue: VecDeque<String>,
+    /// Timestamp of the last sent PRIVMSG for rate-limit spacing.
+    last_send: Option<Instant>,
     ui_frames: u32,
     ui_uploads: u32,
     ui_work: Duration,
@@ -488,6 +507,10 @@ impl LurkrApp {
         let stats = StatsSampler::new();
         let (_directory_tx, directory_rx) = unbounded();
         let (category_tx, category_rx) = unbounded();
+        // Persisted preferences (session-only before this point), restored from
+        // %APPDATA%\LurkR\settings.json on Windows. A launch env var still wins
+        // over the saved value for chat_enabled.
+        let saved = settings::load_settings();
         // Chat can be switched off completely (no IRC connection, no layout,
         // no painting) to leave every core free for video decoding.
         let chat_enabled = std::env::var("LURKR_CHAT")
@@ -497,7 +520,7 @@ impl LurkrApp {
                     "0" | "off" | "false" | "no"
                 )
             })
-            .unwrap_or(true);
+            .unwrap_or(saved.chat_enabled);
         images.set_chat_assets(chat_enabled);
 
         let parent_hwnd = crate::win_surface::extract_hwnd(cc)
@@ -520,12 +543,17 @@ impl LurkrApp {
             runtime,
             chat_hub,
             chat_enabled,
-            chat_badges: true,
-            chat_timestamps: true,
-            chat_size: ChatSize::Medium,
-            default_quality: "best".to_string(),
-            default_muted: false,
-            auto_refresh: true,
+            chat_badges: saved.chat_badges,
+            chat_timestamps: saved.chat_timestamps,
+            chat_size: match saved.chat_size.as_str() {
+                "S" => ChatSize::Small,
+                "L" => ChatSize::Large,
+                _ => ChatSize::Medium,
+            },
+            default_quality: saved.default_quality,
+            default_muted: saved.default_muted,
+            low_latency: saved.low_latency,
+            auto_refresh: saved.auto_refresh,
             sidebar_open: false,
             sidebar_next_refresh: None,
             favorites: load_favorites(),
@@ -534,7 +562,17 @@ impl LurkrApp {
             cpu: 0.0,
             ram: 0,
             next_stats: Instant::now(),
-            frame_debug: std::env::var_os("LURKR_DEBUG_STATS").is_some(),
+            frame_debug: saved.frame_debug
+                || std::env::var_os("LURKR_DEBUG_STATS").is_some(),
+            oauth_token: saved.oauth_token,
+            oauth_username: saved.oauth_username,
+            oauth_client_id: saved.oauth_client_id,
+            oauth_dialog_open: false,
+            oauth_input: String::new(),
+            oauth_error: String::new(),
+            chat_composer: String::new(),
+            send_queue: VecDeque::new(),
+            last_send: None,
             ui_frames: 0,
             ui_uploads: 0,
             ui_work: Duration::ZERO,
@@ -799,13 +837,7 @@ impl LurkrApp {
             playback.stop();
         }
         clear_video(&self.render);
-        if let Some(runtime) = &self.runtime {
-            let hub = Arc::clone(&self.chat_hub);
-            let channel = watch.channel.clone();
-            runtime.spawn(async move {
-                hub.stop(&channel).await;
-            });
-        }
+        self.chat_hub.stop(&watch.channel);
     }
 
     fn open_channel(&mut self, channel: String, quality: Option<String>) {
@@ -872,8 +904,26 @@ impl LurkrApp {
             if self.chat_enabled {
                 let hub = Arc::clone(&self.chat_hub);
                 let chat_channel = channel.clone();
+                let oauth_token = if self.oauth_token.is_empty() {
+                    None
+                } else {
+                    Some(self.oauth_token.clone())
+                };
+                let oauth_username = if self.oauth_username.is_empty() {
+                    None
+                } else {
+                    Some(self.oauth_username.clone())
+                };
                 watch.chat_task = Some(runtime.spawn(async move {
-                    chat_bridge(hub, chat_channel, chat_tx, ctx).await;
+                    chat_bridge(
+                        hub,
+                        chat_channel,
+                        oauth_token,
+                        oauth_username,
+                        chat_tx,
+                        ctx,
+                    )
+                    .await;
                 }));
             } else {
                 drop(chat_tx);
@@ -1294,6 +1344,7 @@ impl LurkrApp {
             quality,
             watch.session,
             surface_hwnd,
+            self.low_latency,
             self.ctx.clone(),
         );
         watch.playback = Some(playback);
@@ -1535,6 +1586,16 @@ impl LurkrApp {
         let ctx = self.ctx.clone();
         let prefs = (self.chat_badges, self.chat_timestamps, self.chat_size);
         let enabled = self.chat_enabled;
+        let oauth_token = if self.oauth_token.is_empty() {
+            None
+        } else {
+            Some(self.oauth_token.clone())
+        };
+        let oauth_username = if self.oauth_username.is_empty() {
+            None
+        } else {
+            Some(self.oauth_username.clone())
+        };
         if let View::Watch(watch) = &mut self.view {
             sync_watch_chat(
                 watch,
@@ -1543,6 +1604,8 @@ impl LurkrApp {
                 self.runtime.as_ref(),
                 &ctx,
                 prefs,
+                oauth_token.clone(),
+                oauth_username.clone(),
             );
         }
         if let Some(watch) = &mut self.suspended_watch {
@@ -1553,6 +1616,8 @@ impl LurkrApp {
                 self.runtime.as_ref(),
                 &ctx,
                 prefs,
+                oauth_token,
+                oauth_username,
             );
         }
         self.images.set_chat_assets(enabled);
@@ -1613,6 +1678,8 @@ impl LurkrApp {
 
 /// Starts/stops the chat task on one watch. `prefs` are
 /// `(badges, timestamps, size)` persisted across channel changes.
+/// `oauth_token` / `oauth_username` are the Twitch login credentials for
+/// sending chat (None = read-only anonymous chat).
 fn sync_watch_chat(
     watch: &mut Watch,
     enabled: bool,
@@ -1620,6 +1687,8 @@ fn sync_watch_chat(
     runtime: Option<&Runtime>,
     ctx: &egui::Context,
     prefs: (bool, bool, ChatSize),
+    oauth_token: Option<String>,
+    oauth_username: Option<String>,
 ) {
     if enabled {
         if watch.chat_task.is_none() {
@@ -1636,7 +1705,7 @@ fn sync_watch_chat(
             let ctx = ctx.clone();
             if let Some(runtime) = runtime {
                 watch.chat_task = Some(runtime.spawn(async move {
-                    chat_bridge(hub, channel, tx, ctx).await;
+                    chat_bridge(hub, channel, oauth_token, oauth_username, tx, ctx).await;
                 }));
             } else {
                 drop(tx);
@@ -1648,13 +1717,9 @@ fn sync_watch_chat(
         }
         watch.chat = ChatView::new();
         watch.chat_rx = unbounded().1;
-        let channel = watch.channel.clone();
-        if let Some(runtime) = runtime {
-            let hub = Arc::clone(hub);
-            runtime.spawn(async move {
-                hub.stop(&channel).await;
-            });
-        }
+        // Stop synchronously so a following re-subscribe (e.g. after login)
+        // cannot race with a deferred shutdown and reuse the anonymous session.
+        hub.stop(&watch.channel);
     }
 }
 
@@ -2657,6 +2722,665 @@ impl LurkrApp {
         }
     }
 
+    // ---------------------------------------------------------------------------
+    // OAuth login dialog (same flow as Chatterino)
+    // ---------------------------------------------------------------------------
+
+    /// Chatterino's login page. It runs Twitch's OAuth implicit grant with
+    /// Chatterino's registered client ID and displays a pasteable login code:
+    /// `username=<login>;user_id=<id>;client_id=<id>;oauth_token=<token>;`
+    /// LurkR uses the same page and parses the same code format, exactly like
+    /// Chatterino2's LoginDialog.cpp ("Paste login info").
+    const LOGIN_URL: &str = "https://chatterino.com/client_login";
+
+    /// Client ID embedded in that page. Used only as a fallback for the Helix
+    /// `/users` lookup when someone pastes a bare token instead of the code.
+    const CHATTERINO_CLIENT_ID: &str = "g5zg0400k4vhrx2g6xi4hgveruamlv";
+
+    /// Draws a modal OAuth login dialog when `oauth_dialog_open` is true.
+    fn draw_oauth_dialog(&mut self, ctx: &egui::Context) {
+        if !self.oauth_dialog_open {
+            return;
+        }
+        let screen_rect = ctx
+            .input(|i| i.viewport().inner_rect)
+            .unwrap_or_else(|| egui::Rect::from_min_size(egui::pos2(0.0, 0.0), egui::vec2(1024.0, 600.0)));
+        let center = screen_rect.center();
+        let dialog_w = 520.0;
+        let dialog_h = 320.0;
+        let rect = egui::Rect::from_center_size(center, egui::vec2(dialog_w, dialog_h));
+
+        egui::Area::new(egui::Id::new("lurkr-oauth-dialog"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(rect.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(
+                    egui::vec2(dialog_w, dialog_h),
+                    egui::Sense::hover(),
+                );
+                let painter = ui.painter();
+                theme::hard_shadow(painter, rect, theme::R_CARD);
+                painter.rect_filled(rect, CornerRadius::same(theme::R_CARD), theme::SURFACE1);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(theme::R_CARD),
+                    Stroke::new(1.0, theme::LINE3),
+                    StrokeKind::Inside,
+                );
+
+                let mut y = rect.top() + 24.0;
+                let x = rect.left() + 24.0;
+                let w = rect.width() - 48.0;
+
+                // Title.
+                let tg = theme::single_galley(
+                    painter,
+                    "LOGIN TO TWITCH CHAT",
+                    theme::font_silks_bold(11.0),
+                    theme::TEXT_HI,
+                    w,
+                );
+                painter.galley(egui::pos2(x, y), tg.clone(), theme::TEXT_HI);
+                y += tg.size().y + 8.0;
+
+                // Subtitle.
+                let sg = theme::wrapped_galley_lh(
+                    painter,
+                    "Click the link below, sign in with Twitch, then copy the login code shown on that page and paste it here:",
+                    theme::font_vt(16.0),
+                    theme::TEXT_MID,
+                    w,
+                    3,
+                    20.0,
+                );
+                painter.galley(egui::pos2(x, y), sg.clone(), theme::TEXT_MID);
+                y += sg.size().y + 14.0;
+
+                // Login page URL (selectable — click to open, or drag to copy).
+                let url_rect_height = {
+                    let url_painter = ui.painter();
+                    let url_galley = theme::wrapped_galley_lh(
+                        &url_painter,
+                        Self::LOGIN_URL,
+                        theme::font_vt(13.0),
+                        theme::PURPLE_TEXT,
+                        w,
+                        5,
+                        16.0,
+                    );
+                    url_galley.size().y
+                };
+                let url_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, y),
+                    egui::vec2(w, url_rect_height),
+                );
+                let url_resp = ui.put(
+                    url_rect,
+                    egui::Label::new(
+                        egui::RichText::new(Self::LOGIN_URL)
+                            .font(theme::font_vt(13.0))
+                            .color(theme::PURPLE_TEXT),
+                    )
+                    .selectable(true),
+                );
+                if url_resp.clicked() {
+                    let _ = Self::open_url(Self::LOGIN_URL);
+                }
+                let _ = url_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                y += url_rect_height + 16.0;
+
+                // Fresh painter after the mutable ui.put borrow.
+                let painter = ui.painter();
+
+                // Login code label.
+                let lg = theme::single_galley(
+                    painter,
+                    "Login code",
+                    theme::font_silks(9.0),
+                    theme::TEXT_LO,
+                    w,
+                );
+                painter.galley(egui::pos2(x, y), lg.clone(), theme::TEXT_LO);
+                y += lg.size().y + 6.0;
+
+                // Token input (TextEdit).
+                let input_h = 30.0;
+                let input_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, y),
+                    egui::vec2(w, input_h),
+                );
+                let input_id = ui.make_persistent_id("oauth-input");
+                let input_resp = ui.interact(input_rect, input_id, egui::Sense::click());
+                if input_resp.clicked() {
+                    ui.ctx().memory_mut(|m| m.request_focus(input_id));
+                }
+                let input_focused = ui.ctx().memory(|m| m.has_focus(input_id));
+                painter.rect_filled(
+                    input_rect,
+                    CornerRadius::same(theme::R_SM),
+                    if input_focused {
+                        theme::INK0
+                    } else {
+                        theme::SURFACE2
+                    },
+                );
+                painter.rect_stroke(
+                    input_rect,
+                    CornerRadius::same(theme::R_SM),
+                    Stroke::new(
+                        1.0,
+                        if input_focused {
+                            theme::VIOLET
+                        } else {
+                            theme::LINE2
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                let text_edit = egui::TextEdit::singleline(&mut self.oauth_input)
+                    .id(input_id)
+                    .font(theme::font_vt(16.0))
+                    .text_color(theme::TEXT_HI)
+                    .background_color(if input_focused {
+                        theme::INK0
+                    } else {
+                        theme::SURFACE2
+                    })
+                    .frame(egui::Frame::NONE)
+                    .margin(egui::Margin::same(8))
+                    .desired_width(w - 16.0);
+                let painter_after = painter.clone();
+                let _ = ui.put(input_rect, text_edit);
+                y += input_h + 8.0;
+
+                // Validation error or current login status.
+                if !self.oauth_error.is_empty() {
+                    let err_color = Color32::from_rgb(255, 120, 120);
+                    let eg = theme::wrapped_galley_lh(
+                        &painter_after,
+                        &self.oauth_error,
+                        theme::font_vt(13.0),
+                        err_color,
+                        w,
+                        2,
+                        16.0,
+                    );
+                    painter_after.galley(egui::pos2(x, y), eg.clone(), err_color);
+                    y += eg.size().y + 8.0;
+                } else if !self.oauth_token.is_empty() {
+                    let status = if self.oauth_username.is_empty() {
+                        "Connected to Twitch chat".to_string()
+                    } else {
+                        format!("Connected as {}", self.oauth_username)
+                    };
+                    let sg = theme::single_galley(
+                        &painter_after,
+                        status.as_str(),
+                        theme::font_vt(13.0),
+                        theme::TEXT_LO,
+                        w,
+                    );
+                    painter_after.galley(egui::pos2(x, y), sg.clone(), theme::TEXT_LO);
+                    y += sg.size().y + 8.0;
+                }
+                y += 8.0;
+
+                // Buttons row.
+                let btn_w = 120.0;
+                let gap = 12.0;
+                let total_w = btn_w * 2.0 + gap;
+                let bx = rect.center().x - total_w * 0.5;
+
+                let connect_enabled = !self.oauth_input.trim().is_empty();
+                let connect_btn = egui::Rect::from_min_size(
+                    egui::pos2(bx, y),
+                    egui::vec2(btn_w, 34.0),
+                );
+                let connect_resp = ui.interact(
+                    connect_btn,
+                    ui.make_persistent_id("oauth-connect"),
+                    egui::Sense::click(),
+                );
+                let connect_t = ui.ctx().animate_bool_with_time(
+                    connect_resp.id.with("hover"),
+                    connect_resp.hovered() && connect_enabled,
+                    0.09,
+                );
+                let connect_fill = theme::mix(theme::ACCENT, theme::ACCENT_HI, connect_t);
+                painter_after.rect_filled(
+                    connect_btn,
+                    CornerRadius::same(theme::R_SM),
+                    connect_fill,
+                );
+                painter_after.rect_stroke(
+                    connect_btn,
+                    CornerRadius::same(theme::R_SM),
+                    Stroke::new(1.0, theme::VIOLET),
+                    StrokeKind::Inside,
+                );
+                let cg = theme::single_galley(
+                    &painter_after,
+                    "CONNECT",
+                    theme::font_silks_bold(10.0),
+                    if connect_enabled {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_OFF
+                    },
+                    btn_w - 20.0,
+                );
+                painter_after.galley(
+                    egui::pos2(
+                        connect_btn.center().x - cg.size().x * 0.5,
+                        connect_btn.center().y - cg.size().y * 0.5,
+                    ),
+                    cg,
+                    if connect_enabled {
+                        Color32::WHITE
+                    } else {
+                        theme::TEXT_OFF
+                    },
+                );
+                let connect_resp = if connect_enabled {
+                    connect_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+                } else {
+                    connect_resp
+                };
+                if connect_resp.clicked() && connect_enabled {
+                    self.submit_oauth_token();
+                }
+
+                let cancel_btn = egui::Rect::from_min_size(
+                    egui::pos2(bx + btn_w + gap, y),
+                    egui::vec2(btn_w, 34.0),
+                );
+                let cancel_resp = ui.interact(
+                    cancel_btn,
+                    ui.make_persistent_id("oauth-cancel"),
+                    egui::Sense::click(),
+                );
+                let cancel_t = ui.ctx().animate_bool_with_time(
+                    cancel_resp.id.with("hover"),
+                    cancel_resp.hovered(),
+                    0.09,
+                );
+                painter_after.rect_filled(
+                    cancel_btn,
+                    CornerRadius::same(theme::R_SM),
+                    theme::mix(theme::SURFACE2, theme::SURFACE3, cancel_t),
+                );
+                painter_after.rect_stroke(
+                    cancel_btn,
+                    CornerRadius::same(theme::R_SM),
+                    Stroke::new(1.0, theme::LINE2),
+                    StrokeKind::Inside,
+                );
+                let cg2 = theme::single_galley(
+                    &painter_after,
+                    "CANCEL",
+                    theme::font_silks_bold(10.0),
+                    theme::TEXT_MID,
+                    btn_w - 20.0,
+                );
+                painter_after.galley(
+                    egui::pos2(
+                        cancel_btn.center().x - cg2.size().x * 0.5,
+                        cancel_btn.center().y - cg2.size().y * 0.5,
+                    ),
+                    cg2,
+                    theme::TEXT_MID,
+                );
+                let cancel_resp = cancel_resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+                if cancel_resp.clicked() {
+                    self.oauth_dialog_open = false;
+                    ctx.request_repaint();
+                }
+
+                // Close on Escape.
+                if ctx.input(|i| i.key_pressed(Key::Escape)) {
+                    self.oauth_dialog_open = false;
+                    ctx.request_repaint();
+                }
+            });
+    }
+
+    /// Looks up the Twitch login that owns `token` through Helix `/users`.
+    /// Used only when a bare token (not the full Chatterino login code) is
+    /// pasted, because the IRC `NICK` must match the authenticated account.
+    fn lookup_twitch_login(&self, token: &str, client_id: &str) -> Option<String> {
+        #[derive(serde::Deserialize)]
+        struct UserEntry {
+            login: String,
+        }
+        #[derive(serde::Deserialize)]
+        struct UsersResponse {
+            data: Vec<UserEntry>,
+        }
+        let resp = self
+            .http
+            .get("https://api.twitch.tv/helix/users")
+            .header("Client-ID", client_id)
+            .bearer_auth(token)
+            .timeout(Duration::from_secs(8))
+            .send()
+            .ok()?;
+        if !resp.status().is_success() {
+            return None;
+        }
+        let body: UsersResponse = resp.json().ok()?;
+        body.data
+            .first()
+            .map(|user| user.login.trim().to_ascii_lowercase())
+            .filter(|login| !login.is_empty())
+    }
+
+    /// Submits the login code pasted from chatterino.com/client_login.
+    fn submit_oauth_token(&mut self) {
+        let mut creds = parse_login_code(&self.oauth_input);
+        creds.token = creds
+            .token
+            .trim()
+            .strip_prefix("oauth:")
+            .unwrap_or(creds.token.trim())
+            .to_string();
+        if creds.token.is_empty() {
+            self.oauth_error =
+                "Paste the login code from chatterino.com/client_login.".to_string();
+            return;
+        }
+        let client_id = if creds.client_id.trim().is_empty() {
+            Self::CHATTERINO_CLIENT_ID.to_string()
+        } else {
+            creds.client_id.trim().to_string()
+        };
+        if creds.username.trim().is_empty() {
+            match self.lookup_twitch_login(&creds.token, &client_id) {
+                Some(login) => creds.username = login,
+                None => {
+                    self.oauth_error = "Could not read the login code. Paste the whole code shown on chatterino.com/client_login (username=...;user_id=...;client_id=...;oauth_token=...;).".to_string();
+                    return;
+                }
+            }
+        }
+        self.oauth_token = creds.token;
+        self.oauth_username = creds.username;
+        self.oauth_client_id = client_id;
+        self.oauth_input.clear();
+        self.oauth_error.clear();
+        self.oauth_dialog_open = false;
+        self.last_send = None;
+        self.send_queue.clear();
+        // Persist immediately.
+        settings::save_settings(&settings::PersistentSettings {
+            low_latency: self.low_latency,
+            default_quality: self.default_quality.clone(),
+            default_muted: self.default_muted,
+            chat_enabled: self.chat_enabled,
+            chat_badges: self.chat_badges,
+            chat_timestamps: self.chat_timestamps,
+            chat_size: match self.chat_size {
+                ChatSize::Small => "S",
+                ChatSize::Large => "L",
+                ChatSize::Medium => "M",
+            }
+            .to_string(),
+            auto_refresh: self.auto_refresh,
+            frame_debug: self.frame_debug,
+            oauth_token: self.oauth_token.clone(),
+            oauth_username: self.oauth_username.clone(),
+            oauth_client_id: self.oauth_client_id.clone(),
+        });
+        // Reconnect chat sessions so they authenticate with the new token.
+        if self.chat_enabled {
+            self.chat_enabled = false;
+            self.sync_chat_subscription();
+            self.chat_enabled = true;
+            self.sync_chat_subscription();
+        }
+        self.ctx.request_repaint();
+    }
+
+    // ---------------------------------------------------------------------------
+    // Chat composer (send prototype)
+    // ---------------------------------------------------------------------------
+
+    /// Draws the chat composer in `area`, which is the reserved strip at the
+    /// bottom of the chat rail (never over the stream area or INFO tab).
+    pub(super) fn draw_chat_composer(&mut self, ui: &mut egui::Ui, area: egui::Rect) {
+        let composer_rect = area;
+        let painter = ui
+            .painter()
+            .with_clip_rect(area.intersect(ui.clip_rect()));
+        painter.rect_filled(composer_rect, CornerRadius::ZERO, theme::INK1);
+        painter.rect_filled(
+            egui::Rect::from_min_size(
+                egui::pos2(composer_rect.left(), composer_rect.top()),
+                egui::vec2(composer_rect.width(), 1.0),
+            ),
+            CornerRadius::ZERO,
+            theme::LINE1,
+        );
+
+        let pad = 10.0;
+        let inner_x = composer_rect.left() + pad;
+        let inner_w = (composer_rect.width() - pad * 2.0 - 80.0).max(100.0);
+        let cy = composer_rect.center().y;
+
+        // Input field (TextEdit).
+        let input_rect = egui::Rect::from_min_size(
+            egui::pos2(inner_x, cy - 14.0),
+            egui::vec2(inner_w, 28.0),
+        );
+        let input_id = ui.scope_id().with("chat-composer");
+        let input_resp = ui.interact(input_rect, input_id, egui::Sense::click());
+        if input_resp.clicked() {
+            ui.ctx().memory_mut(|m| m.request_focus(input_id));
+        }
+        let input_focused = ui.ctx().memory(|m| m.has_focus(input_id));
+        painter.rect_filled(
+            input_rect,
+            CornerRadius::same(theme::R_SM),
+            if input_focused {
+                theme::INK0
+            } else {
+                theme::SURFACE2
+            },
+        );
+        painter.rect_stroke(
+            input_rect,
+            CornerRadius::same(theme::R_SM),
+            Stroke::new(
+                1.0,
+                if input_focused {
+                    theme::VIOLET
+                } else {
+                    theme::LINE2
+                },
+            ),
+            StrokeKind::Inside,
+        );
+        let text_edit = egui::TextEdit::singleline(&mut self.chat_composer)
+            .id(input_id)
+            .font(theme::font_vt(17.0))
+            .text_color(theme::TEXT_HI)
+            .background_color(if input_focused {
+                theme::INK0
+            } else {
+                theme::SURFACE2
+            })
+            .frame(egui::Frame::NONE)
+            .margin(egui::Margin::same(8))
+            .desired_width(inner_w - 16.0);
+        let painter_after = painter.clone();
+        let _ = ui.put(input_rect, text_edit);
+        if self.chat_composer.chars().count() > 500 {
+            self.chat_composer = self.chat_composer.chars().take(500).collect();
+        }
+
+        // Char count.
+        let count_text = format!("{} / 500", self.chat_composer.chars().count());
+        let count_galley = theme::single_galley(
+            &painter_after,
+            count_text.as_str(),
+            theme::font_silks(9.0),
+            theme::TEXT_LO,
+            40.0,
+        );
+        let count_x = composer_rect.right() - pad - count_galley.size().x;
+        painter_after.galley(
+            egui::pos2(count_x, cy - count_galley.size().y * 0.5),
+            count_galley,
+            theme::TEXT_LO,
+        );
+
+        // Send button.
+        let send_rect = egui::Rect::from_min_size(
+            egui::pos2(input_rect.right() + 8.0, cy - 14.0),
+            egui::vec2(64.0, 28.0),
+        );
+        let can_send = !self.chat_composer.trim().is_empty();
+        let send_resp = ui.interact(
+            send_rect,
+            ui.make_persistent_id("chat-send"),
+            egui::Sense::click(),
+        );
+        let send_t = ui.ctx().animate_bool_with_time(
+            send_resp.id.with("hover"),
+            send_resp.hovered() && can_send,
+            0.09,
+        );
+        let send_fill = if can_send {
+            theme::mix(theme::ACCENT, theme::ACCENT_HI, send_t)
+        } else {
+            theme::SURFACE2
+        };
+        let send_fg = if can_send {
+            Color32::WHITE
+        } else {
+            theme::TEXT_OFF
+        };
+        painter_after.rect_filled(send_rect, CornerRadius::same(theme::R_SM), send_fill);
+        painter_after.rect_stroke(
+            send_rect,
+            CornerRadius::same(theme::R_SM),
+            Stroke::new(1.0, theme::VIOLET),
+            StrokeKind::Inside,
+        );
+        let sg = theme::single_galley(
+            &painter_after,
+            "SEND",
+            theme::font_silks_bold(10.0),
+            send_fg,
+            44.0,
+        );
+        painter_after.galley(
+            egui::pos2(
+                send_rect.center().x - sg.size().x * 0.5,
+                send_rect.center().y - sg.size().y * 0.5,
+            ),
+            sg,
+            send_fg,
+        );
+        let send_resp = if can_send {
+            send_resp.on_hover_cursor(egui::CursorIcon::PointingHand)
+        } else {
+            send_resp
+        };
+        let enter_pressed =
+            input_focused && ui.ctx().input(|i| i.key_pressed(Key::Enter));
+        if can_send && (send_resp.clicked() || enter_pressed) {
+            self.queue_chat_message();
+        }
+    }
+
+    /// Queues a chat message for rate-limited sending.
+    fn queue_chat_message(&mut self) {
+        let text: String = self.chat_composer.trim().chars().take(500).collect();
+        if text.is_empty() {
+            return;
+        }
+        self.chat_composer.clear();
+        self.send_queue.push_back(text);
+        self.process_send_queue();
+    }
+
+    /// Sends queued chat messages at a safe rate (~1 per 2s, under Twitch's
+    /// ~20 msgs/30s limit). Messages stay queued while the IRC session is not
+    /// connected yet and are sent as soon as it is.
+    fn process_send_queue(&mut self) {
+        if self.send_queue.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if let Some(last) = self.last_send {
+            let elapsed = now.duration_since(last);
+            let min_gap = Duration::from_secs(2);
+            if elapsed < min_gap {
+                self.ctx.request_repaint_after(min_gap - elapsed);
+                return;
+            }
+        }
+        let channel = match &self.view {
+            View::Watch(watch) => watch.channel.clone(),
+            _ => return,
+        };
+        let Some(text) = self.send_queue.front().cloned() else {
+            return;
+        };
+        if self.chat_hub.send(&channel, &text) {
+            self.send_queue.pop_front();
+            self.last_send = Some(now);
+        } else {
+            // Session is still connecting; retry shortly without dropping it.
+            self.ctx.request_repaint_after(Duration::from_millis(500));
+            return;
+        }
+        if !self.send_queue.is_empty() {
+            self.ctx
+                .request_repaint_after(Duration::from_secs(2));
+        }
+    }
+
+    /// Opens a URL in the default browser.
+    fn open_url(url: &str) -> bool {
+        if cfg!(target_os = "windows") {
+            // Use ShellExecuteW directly instead of cmd /C start, because
+            // cmd.exe interprets '&' in the URL as a command separator and
+            // truncates the OAuth URL at the first '&'.
+            unsafe extern "system" {
+                fn ShellExecuteW(
+                    hwnd: *mut c_void,
+                    operation: *const u16,
+                    file: *const u16,
+                    parameters: *const u16,
+                    directory: *const u16,
+                    show_cmd: i32,
+                ) -> *mut c_void;
+            }
+            let wide: Vec<u16> = url
+                .encode_utf16()
+                .chain(std::iter::once(0))
+                .collect();
+            let open: Vec<u16> = "open\0".encode_utf16().collect();
+            let result = unsafe {
+                ShellExecuteW(
+                    std::ptr::null_mut(),
+                    open.as_ptr(),
+                    wide.as_ptr(),
+                    std::ptr::null(),
+                    std::ptr::null(),
+                    1, // SW_SHOWNORMAL
+                )
+            };
+            result as isize > 32
+        } else {
+            std::process::Command::new("xdg-open")
+                .arg(url)
+                .spawn()
+                .is_ok()
+        }
+    }
+
     fn wake_delay_ms(&self) -> u64 {
         let now = Instant::now();
         let mut delay: u64 = 1000;
@@ -2721,6 +3445,31 @@ impl eframe::App for LurkrApp {
         }
     }
 
+    /// Persists session preferences to disk when the app exits so they are
+    /// restored on the next launch.
+    fn on_exit(&mut self) {
+        let chat_size = match self.chat_size {
+            ChatSize::Small => "S",
+            ChatSize::Large => "L",
+            ChatSize::Medium => "M",
+        };
+        let settings = settings::PersistentSettings {
+            low_latency: self.low_latency,
+            default_quality: self.default_quality.clone(),
+            default_muted: self.default_muted,
+            chat_enabled: self.chat_enabled,
+            chat_badges: self.chat_badges,
+            chat_timestamps: self.chat_timestamps,
+            chat_size: chat_size.to_string(),
+            auto_refresh: self.auto_refresh,
+            frame_debug: self.frame_debug,
+            oauth_token: self.oauth_token.clone(),
+            oauth_username: self.oauth_username.clone(),
+            oauth_client_id: self.oauth_client_id.clone(),
+        };
+        settings::save_settings(&settings);
+    }
+
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let started = Instant::now();
         self.images.poll(ui.ctx());
@@ -2744,7 +3493,9 @@ impl eframe::App for LurkrApp {
             self.draw_watch_view(ui);
         } else {
             self.draw_topbar(ui);
-            if !matches!(self.view, View::Watch(_)) && self.suspended_watch.is_some() {
+            if !matches!(self.view, View::Watch(_) | View::Settings(_))
+                && self.suspended_watch.is_some()
+            {
                 self.draw_miniplayer(ui);
             }
             if self.sidebar_open {
@@ -2772,6 +3523,8 @@ impl eframe::App for LurkrApp {
             self.draw_quality_popup(ui.ctx());
         }
         self.draw_toast(ui.ctx());
+        self.draw_oauth_dialog(ui.ctx());
+        self.process_send_queue();
 
         let delay = self.wake_delay_ms();
         ui.ctx()
@@ -2831,13 +3584,66 @@ fn clear_video(render: &Option<RenderState>) {
     }
 }
 
+/// Parsed Twitch login credentials. Mirrors Chatterino's "Paste login info"
+/// (`username=...;user_id=...;client_id=...;oauth_token=...;`) produced by
+/// chatterino.com/client_login, and also accepts `&`-separated redirect
+/// fragments or a bare `oauth:` / access token.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct LoginCode {
+    username: String,
+    token: String,
+    client_id: String,
+}
+
+fn parse_login_code(input: &str) -> LoginCode {
+    let trimmed = input.trim();
+    let mut code = LoginCode::default();
+    if trimmed.is_empty() {
+        return code;
+    }
+    // A pasted redirect URL carries the parameters after '#'.
+    let payload = trimmed
+        .split_once('#')
+        .map(|(_, fragment)| fragment)
+        .filter(|fragment| fragment.contains('='))
+        .unwrap_or(trimmed);
+    let mut saw_pair = false;
+    for part in payload.split([';', '&', '\n', '\r']) {
+        let part = part.trim();
+        let Some((key, value)) = part.split_once('=') else {
+            continue;
+        };
+        let value = value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        saw_pair = true;
+        match key.trim() {
+            "oauth_token" | "access_token" => {
+                code.token = value.strip_prefix("oauth:").unwrap_or(value).to_string();
+            }
+            "username" | "login" => code.username = value.to_ascii_lowercase(),
+            "client_id" => code.client_id = value.to_string(),
+            _ => {}
+        }
+    }
+    if !saw_pair {
+        code.token = trimmed.strip_prefix("oauth:").unwrap_or(trimmed).to_string();
+    }
+    code
+}
+
 async fn chat_bridge(
     hub: Arc<ChatHub>,
     channel: String,
+    oauth_token: Option<String>,
+    oauth_username: Option<String>,
     tx: Sender<ChatEvent>,
     ctx: egui::Context,
 ) {
-    let (session, mut rx, guard) = hub.subscribe(&channel).await;
+    let (session, mut rx, guard) = hub
+        .subscribe(&channel, oauth_token, oauth_username)
+        .await;
     let _ = tx.send(session.snapshot());
     ctx.request_repaint();
     let mut last_repaint = Instant::now();
@@ -3110,5 +3916,27 @@ mod tests {
     fn wake_delay_for_idle_home_is_one_second() {
         let watch = test_watch("playing", true);
         assert_eq!(stage::stage_of(&watch), stage::Stage::Live);
+    }
+
+    #[test]
+    fn parses_chatterino_login_code() {
+        let code = parse_login_code(
+            "username=SomeUser;user_id=123;client_id=g5zg0400k4vhrx2g6xi4hgveruamlv;oauth_token=abc123;",
+        );
+        assert_eq!(code.username, "someuser");
+        assert_eq!(code.token, "abc123");
+        assert_eq!(code.client_id, "g5zg0400k4vhrx2g6xi4hgveruamlv");
+
+        let prefixed = parse_login_code("oauth_token=oauth:xyz");
+        assert_eq!(prefixed.token, "xyz");
+
+        let bare = parse_login_code("  justtoken  ");
+        assert_eq!(bare.token, "justtoken");
+        assert!(bare.username.is_empty());
+
+        let fragment = parse_login_code(
+            "https://chatterino.com/client_login#access_token=tok&scope=chat%3Aedit",
+        );
+        assert_eq!(fragment.token, "tok");
     }
 }

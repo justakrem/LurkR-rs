@@ -85,6 +85,7 @@ impl Playback {
         quality: String,
         session: u64,
         hwnd: Option<usize>,
+        low_latency: bool,
         ctx: egui::Context,
     ) -> Self {
         let (event_tx, event_rx) = unbounded();
@@ -119,6 +120,7 @@ impl Playback {
                             command_rx.clone(),
                             Arc::clone(&stop),
                             Arc::clone(&paused),
+                            low_latency,
                             ctx.clone(),
                         ) {
                             Ok(()) => return,
@@ -141,6 +143,7 @@ impl Playback {
                         pool,
                         stop,
                         paused,
+                        low_latency,
                         ctx,
                     );
                 })
@@ -590,6 +593,7 @@ fn run(
     pool: Arc<Mutex<Vec<Vec<u8>>>>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    low_latency: bool,
     ctx: egui::Context,
 ) {
     let emit = |event: PlayerEvent| {
@@ -664,8 +668,10 @@ fn run(
     ));
     let sink_ptr = (&*sink) as *const FrameSink as *mut c_void;
 
-    // Hardware decoding (D3D11VA) with a 1 s network cache; late frames are
-    // dropped rather than queued so the stream stays live.
+    // Hardware decoding (D3D11VA); late frames are dropped rather than queued
+    // so the stream stays live. Low-latency mode trims VLC's network buffer.
+    let caching_ms = if low_latency { 400 } else { 1000 };
+    let network_caching = format!("--network-caching={caching_ms}");
     let arguments: Vec<CString> = [
         "--intf=dummy",
         "--no-video-title-show",
@@ -674,7 +680,7 @@ fn run(
         "--drop-late-frames",
         "--skip-frames",
         "--quiet",
-        "--network-caching=1000",
+        network_caching.as_str(),
         "--avcodec-hw=any",
     ]
     .iter()
@@ -748,8 +754,8 @@ fn run(
         let media_options = [
             ":http-user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36".to_string(),
             ":http-referrer=https://www.twitch.tv/".to_string(),
-            ":network-caching=1000".to_string(),
-            ":live-caching=1000".to_string(),
+            format!(":network-caching={caching_ms}"),
+            format!(":live-caching={caching_ms}"),
         ];
         for option in &media_options {
             if let Ok(option) = CString::new(option.as_str()) {

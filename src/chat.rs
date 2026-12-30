@@ -3,9 +3,11 @@
 //! This is a Rust port of the parts of Chatterino2 that are needed to *display*
 //! chat: the anonymous IRC connection, IRCv3 tag parsing, badge resolution,
 //! native Twitch emotes, BTTV/FFZ/7TV emotes, and the moderation/sub events.
-//! It intentionally has no Qt/GUI dependency and no account/OAuth handling;
-//! chat is read-only and rendered natively by `chatview`. Behavior is modeled
-//! after Chatterino2 (MIT licensed, https://github.com/Chatterino/chatterino2).
+//! It intentionally has no Qt/GUI dependency and is rendered natively by
+//! `chatview`. Behavior is modeled after Chatterino2 (MIT licensed,
+//! https://github.com/Chatterino/chatterino2): anonymous IRC for reading, and
+//! `PASS oauth:<token>` + `NICK <username>` + `PRIVMSG #channel :text` for
+//! sending when a Twitch login is configured.
 
 use crate::twitch::fetch_user_id;
 use serde::de::DeserializeOwned;
@@ -17,7 +19,8 @@ use std::sync::{Arc, Mutex as StdMutex, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
-use tokio::sync::{Mutex, OnceCell, RwLock, broadcast};
+use std::sync::Mutex;
+use tokio::sync::{mpsc, OnceCell, RwLock, broadcast};
 use tokio_rustls::TlsConnector;
 use tokio_rustls::rustls::pki_types::ServerName;
 use tokio_rustls::rustls::{ClientConfig, RootCertStore};
@@ -167,7 +170,14 @@ struct CachedEmotes {
 
 pub struct ChatSession {
     channel: String,
+    /// OAuth token for sending chat (`oauth:` prefix stripped before use).
+    oauth_token: Option<String>,
+    /// Twitch login name that owns `oauth_token`. Chatterino uses this as
+    /// NICK on the authenticated IRC connection.
+    oauth_username: Option<String>,
     sender: broadcast::Sender<ChatEvent>,
+    /// Outgoing PRIVMSG messages to send over the IRC connection.
+    tx: std::sync::Mutex<Option<mpsc::UnboundedSender<String>>>,
     subscribers: AtomicUsize,
     stopped: AtomicBool,
     connected: AtomicBool,
@@ -214,12 +224,14 @@ impl ChatHub {
     pub async fn subscribe(
         self: &Arc<Self>,
         channel: &str,
+        oauth_token: Option<String>,
+        oauth_username: Option<String>,
     ) -> (
         Arc<ChatSession>,
         broadcast::Receiver<ChatEvent>,
         SubscriberGuard,
     ) {
-        let mut sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock().unwrap();
 
         let existing = sessions
             .get(channel)
@@ -230,7 +242,7 @@ impl ChatHub {
             session
         } else {
             sessions.remove(channel);
-            let session = ChatSession::new(channel);
+            let session = ChatSession::new(channel, oauth_token, oauth_username);
             let task_session = Arc::clone(&session);
             let hub = Arc::clone(self);
             let handle = tokio::spawn(async move {
@@ -247,9 +259,9 @@ impl ChatHub {
         (session, rx, guard)
     }
 
-    pub async fn stop(&self, channel: &str) {
+    pub fn stop(&self, channel: &str) {
         let session = {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = self.sessions.lock().unwrap();
             sessions.remove(channel)
         };
         if let Some(session) = session {
@@ -257,10 +269,20 @@ impl ChatHub {
         }
     }
 
+    /// Sends `text` to the active session for `channel`. Returns false when no
+    /// live session exists (chat not connected yet) or the writer task is gone.
+    pub fn send(&self, channel: &str, text: &str) -> bool {
+        let sessions = self.sessions.lock().unwrap();
+        sessions
+            .get(channel)
+            .filter(|session| !session.stopped.load(Ordering::SeqCst))
+            .is_some_and(|session| session.send_message(text))
+    }
+
     #[allow(dead_code)] // used by the ignored live-IRC test
-    pub async fn stop_all(&self) {
+    pub fn stop_all(&self) {
         let sessions: Vec<Arc<ChatSession>> = {
-            let mut sessions = self.sessions.lock().await;
+            let mut sessions = self.sessions.lock().unwrap();
             sessions.drain().map(|(_, session)| session).collect()
         };
         for session in sessions {
@@ -269,7 +291,7 @@ impl ChatHub {
     }
 
     async fn forget_session(&self, session: &Arc<ChatSession>) {
-        let mut sessions = self.sessions.lock().await;
+        let mut sessions = self.sessions.lock().unwrap();
         if sessions
             .get(&session.channel)
             .is_some_and(|current| Arc::ptr_eq(current, session))
@@ -295,7 +317,7 @@ impl ChatHub {
 
     async fn channel_index(&self, room_id: &str) -> Arc<EmoteIndex> {
         {
-            let cache = self.channel_emotes.lock().await;
+            let cache = self.channel_emotes.lock().unwrap();
             if let Some(cached) = cache.get(room_id)
                 && cached.fetched.elapsed() < CHANNEL_EMOTE_TTL
             {
@@ -307,7 +329,7 @@ impl ChatHub {
         let channel = fetch_channel_emotes(&self.http, room_id).await;
         let index = Arc::new(EmoteIndex { global, channel });
 
-        let mut cache = self.channel_emotes.lock().await;
+        let mut cache = self.channel_emotes.lock().unwrap();
         cache.retain(|_, cached| cached.fetched.elapsed() < CHANNEL_EMOTE_TTL);
         while cache.len() >= CHANNEL_EMOTE_CACHE_LIMIT {
             let Some(oldest) = cache
@@ -349,11 +371,18 @@ impl ChatHub {
 }
 
 impl ChatSession {
-    fn new(channel: &str) -> Arc<Self> {
+    fn new(
+        channel: &str,
+        oauth_token: Option<String>,
+        oauth_username: Option<String>,
+    ) -> Arc<Self> {
         let (sender, _) = broadcast::channel(512);
         Arc::new(Self {
             channel: channel.to_string(),
+            oauth_token,
+            oauth_username,
             sender,
+            tx: Mutex::new(None),
             subscribers: AtomicUsize::new(0),
             stopped: AtomicBool::new(false),
             connected: AtomicBool::new(false),
@@ -363,6 +392,36 @@ impl ChatSession {
             emote_loading: AtomicBool::new(false),
             emotes_loaded: AtomicBool::new(false),
         })
+    }
+
+    /// Sets the outgoing message channel after the session is created.
+    pub fn set_tx(&self, tx: mpsc::UnboundedSender<String>) {
+        if let Ok(mut guard) = self.tx.lock() {
+            guard.replace(tx);
+        }
+    }
+
+    /// Sends a PRIVMSG to the channel. Returns false if the session isn't
+    /// ready yet (no tx channel wired up) or the text is empty.
+    /// Newlines are flattened (IRC is line-based) and the payload is capped at
+    /// Twitch's 500-character chat limit, matching Chatterino's send path.
+    pub fn send_message(&self, text: &str) -> bool {
+        let flattened: String = text
+            .chars()
+            .map(|ch| if ch == '\r' || ch == '\n' { ' ' } else { ch })
+            .collect();
+        let trimmed = flattened.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        let payload: String = trimmed.chars().take(500).collect();
+        let Ok(guard) = self.tx.lock() else {
+            return false;
+        };
+        let Some(tx) = guard.as_ref() else {
+            return false;
+        };
+        tx.send(payload).is_ok()
     }
 
     fn subscribe(self: &Arc<Self>) -> SubscriberGuard {
@@ -487,7 +546,7 @@ fn chat_tls_config() -> Result<std::sync::Arc<ClientConfig>, String> {
     Ok(CONFIG.get().cloned().unwrap_or(config))
 }
 
-async fn run_irc(hub: &Arc<ChatHub>, session: &Arc<ChatSession>) -> Result<(), String> {
+async fn open_irc_tls() -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
     let tcp = tokio::time::timeout(
         Duration::from_secs(10),
         TcpStream::connect((IRC_HOST, IRC_PORT)),
@@ -505,44 +564,134 @@ async fn run_irc(hub: &Arc<ChatHub>, session: &Arc<ChatSession>) -> Result<(), S
         .await
         .map_err(|_| "TLS handshake timed out.".to_string())?
         .map_err(|e| format!("TLS handshake failed: {e}"))?;
+    Ok(tls)
+}
 
-    let (read_half, mut writer) = tokio::io::split(tls);
+async fn run_irc(hub: &Arc<ChatHub>, session: &Arc<ChatSession>) -> Result<(), String> {
+    // Two connections, exactly like Chatterino's TwitchIrcServer:
+    //   read  connection: authenticates + JOINs the channel, receives chat
+    //   write connection: authenticates only, sends PRIVMSG
+    // Twitch does not echo a PRIVMSG back to the connection that sent it, so
+    // with a single connection your own messages never appear. A separate
+    // write connection makes Twitch relay them to the read connection (with
+    // your real badges/emotes), which is how Chatterino sees sent messages.
+    let read_tls = open_irc_tls().await?;
+    let (read_half, read_writer) = tokio::io::split(read_tls);
     let mut reader = BufReader::new(read_half);
+    let read_writer = Arc::new(tokio::sync::Mutex::new(read_writer));
 
-    let nick = format!("justinfan{}", anonymous_nick());
-    send_line(&mut writer, "CAP REQ :twitch.tv/tags twitch.tv/commands").await?;
-    send_line(&mut writer, "PASS SCHMOOPIIE").await?;
-    send_line(&mut writer, &format!("NICK {nick}")).await?;
-    send_line(&mut writer, &format!("JOIN #{}", session.channel)).await?;
-    send_line(&mut writer, "CAP END").await?;
+    let write_tls = open_irc_tls().await?;
+    let (write_half, write_writer) = tokio::io::split(write_tls);
+    let mut write_reader = BufReader::new(write_half);
+    let write_writer = Arc::new(tokio::sync::Mutex::new(write_writer));
+
+    // --- Auth: OAuth token or anonymous justinfan -------------------------
+    // Mirrors Chatterino's TwitchIrcServer::initializeConnection:
+    //   NICK <account login>
+    //   PASS oauth:<token>   (prefix added if the pasted token lacks it)
+    // and, when logged out, the anonymous justinfan / SCHMOOPIIE pair.
+    let (nick, pass) = match &session.oauth_token {
+        Some(token) => {
+            let login = session
+                .oauth_username
+                .as_deref()
+                .map(str::trim)
+                .filter(|login| !login.is_empty())
+                .unwrap_or("lurkr")
+                .to_ascii_lowercase();
+            let token = token.trim();
+            let token = token.strip_prefix("oauth:").unwrap_or(token);
+            (login, format!("oauth:{token}"))
+        }
+        None => {
+            let nick = format!("justinfan{}", anonymous_nick());
+            (nick, "SCHMOOPIIE".to_string())
+        }
+    };
+
+    // Read connection: CAP + auth + JOIN.
+    {
+        let mut guard = read_writer.lock().await;
+        send_line(&mut *guard, "CAP REQ :twitch.tv/tags twitch.tv/commands").await?;
+        send_line(&mut *guard, &format!("PASS {pass}")).await?;
+        send_line(&mut *guard, &format!("NICK {nick}")).await?;
+        send_line(&mut *guard, "CAP END").await?;
+        send_line(&mut *guard, &format!("JOIN #{}", session.channel)).await?;
+    }
+
+    // Write connection: CAP + auth, no JOIN (Chatterino's ConnectionType::Write).
+    {
+        let mut guard = write_writer.lock().await;
+        send_line(&mut *guard, "CAP REQ :twitch.tv/tags twitch.tv/commands").await?;
+        send_line(&mut *guard, &format!("PASS {pass}")).await?;
+        send_line(&mut *guard, &format!("NICK {nick}")).await?;
+        send_line(&mut *guard, "CAP END").await?;
+    }
+
+    // --- Outgoing message channel -----------------------------------------
+    // The UI pushes text here; the write connection turns it into PRIVMSG.
+    let (command_tx, mut command_rx) = mpsc::unbounded_channel::<String>();
+    session.set_tx(command_tx);
+
+    let mut read_buf = String::new();
+    let mut write_buf = String::new();
 
     loop {
         if session.stopped.load(Ordering::SeqCst) {
             return Ok(());
         }
 
-        let mut line = String::new();
-        let read =
-            tokio::time::timeout(Duration::from_secs(360), reader.read_line(&mut line)).await;
-
-        match read {
-            Err(_) => return Err("Timed out waiting for Twitch chat data.".to_string()),
-            Ok(Err(err)) => return Err(format!("Twitch chat read error: {err}")),
-            Ok(Ok(0)) => return Err("Twitch chat closed the connection.".to_string()),
-            Ok(Ok(_)) => {}
+        tokio::select! {
+            read_res = tokio::time::timeout(
+                Duration::from_secs(360),
+                reader.read_line(&mut read_buf),
+            ) => {
+                match read_res {
+                    Err(_) => return Err("Timed out waiting for Twitch chat data.".to_string()),
+                    Ok(Err(err)) => return Err(format!("Twitch chat read error: {err}")),
+                    Ok(Ok(0)) => return Err("Twitch chat closed the connection.".to_string()),
+                    Ok(Ok(_)) => {}
+                }
+                let line = read_buf.trim_end_matches(['\r', '\n']).to_string();
+                read_buf.clear();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(token) = line.strip_prefix("PING ") {
+                    let mut guard = read_writer.lock().await;
+                    let _ = send_line(&mut *guard, &format!("PONG {token}")).await;
+                    continue;
+                }
+                process_line(hub, session, &line).await?;
+            }
+            maybe_msg = command_rx.recv() => {
+                let Some(msg) = maybe_msg else {
+                    return Ok(());
+                };
+                let line = format!("PRIVMSG #{} :{}", session.channel, msg);
+                let mut guard = write_writer.lock().await;
+                send_line(&mut *guard, &line).await?;
+            }
+            write_res = write_reader.read_line(&mut write_buf) => {
+                match write_res {
+                    Ok(0) => return Err("Twitch chat write connection closed.".to_string()),
+                    Err(err) => return Err(format!("Twitch chat write error: {err}")),
+                    Ok(_) => {}
+                }
+                let line = write_buf.trim_end_matches(['\r', '\n']).to_string();
+                write_buf.clear();
+                if line.is_empty() {
+                    continue;
+                }
+                if let Some(token) = line.strip_prefix("PING ") {
+                    let mut guard = write_writer.lock().await;
+                    let _ = send_line(&mut *guard, &format!("PONG {token}")).await;
+                    continue;
+                }
+                // USERSTATE / NOTICE / errors from the write side.
+                let _ = process_line(hub, session, &line).await;
+            }
         }
-
-        let line = line.trim_end_matches(['\r', '\n']);
-        if line.is_empty() {
-            continue;
-        }
-
-        if let Some(token) = line.strip_prefix("PING ") {
-            send_line(&mut writer, &format!("PONG {token}")).await?;
-            continue;
-        }
-
-        process_line(hub, session, line).await?;
     }
 }
 
@@ -722,7 +871,15 @@ async fn process_line(
         "NOTICE" => {
             let text = irc.params.get(1).cloned().unwrap_or_default();
             if !text.trim().is_empty() {
-                session.emit(ChatEvent::Notice { text });
+                session.emit(ChatEvent::Notice { text: text.clone() });
+                // Twitch sends one of these and then closes the socket when
+                // the OAuth token / nick pair is rejected. Surface the real
+                // reason instead of a generic "connection closed" retry loop.
+                if text.contains("Login authentication failed")
+                    || text.contains("Improperly formatted auth")
+                {
+                    return Err(text);
+                }
             }
         }
         "ROOMSTATE" => {
@@ -1802,7 +1959,7 @@ mod tests {
     #[ignore = "connects to live Twitch IRC and emote APIs"]
     async fn live_twitch_chat_connects() {
         let hub = ChatHub::new(reqwest::Client::new());
-        let (_session, mut rx, _guard) = hub.subscribe("xqc").await;
+        let (_session, mut rx, _guard) = hub.subscribe("xqc", None, None).await;
 
         let deadline = tokio::time::Instant::now() + Duration::from_secs(90);
         let mut connected = false;
@@ -1819,7 +1976,20 @@ mod tests {
             }
         }
 
-        hub.stop_all().await;
+        hub.stop_all();
         assert!(connected, "expected Twitch IRC to report connected");
+    }
+
+    #[test]
+    fn send_message_flattens_newlines_and_caps_at_500_chars() {
+        let session = ChatSession::new("test", None, None);
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        session.set_tx(tx);
+        assert!(session.send_message("  hello\r\nworld  "));
+        assert_eq!(rx.try_recv().unwrap(), "hello  world");
+        assert!(!session.send_message("   \n  "));
+        let long = "a".repeat(600);
+        assert!(session.send_message(&long));
+        assert_eq!(rx.try_recv().unwrap().chars().count(), 500);
     }
 }

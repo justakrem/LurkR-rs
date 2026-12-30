@@ -258,6 +258,64 @@ fn telemetry(
     }
 }
 
+/// Low-latency live-edge tuning. Starting two seconds before the end of the
+/// playlist window (one 2 s segment of headroom) puts playback near Twitch's
+/// live edge with enough of the newest segment buffered to survive the HLS
+/// demuxer's playlist refresh cadence. A small pitch-corrected speed-up then
+/// absorbs the startup/reload stall and any later drift so the delay settles
+/// around two seconds, pausing whenever the forward buffer gets thin so the
+/// live edge never turns into repeated stalls or audio underruns.
+///
+/// These constants are final. The temporary `LURKR_LL_*` environment hooks
+/// used during tuning have been removed.
+const LOW_LATENCY_START_MARGIN: f64 = 2.0;
+const LOW_LATENCY_CATCHUP_START: f64 = 2.4;
+const LOW_LATENCY_CATCHUP_STOP: f64 = 2.05;
+const LOW_LATENCY_MAX_CATCHUP_BEHIND: f64 = 6.0;
+const LOW_LATENCY_SPEED: f64 = 1.25;
+const LOW_LATENCY_CATCHUP_WARMUP: f64 = 0.5;
+const LOW_LATENCY_CATCHUP_START_CACHE: f64 = 0.5;
+const LOW_LATENCY_CATCHUP_STOP_CACHE: f64 = 0.3;
+
+fn start_option(stats: &Option<MediaStats>) -> Option<String> {
+    let margin = LOW_LATENCY_START_MARGIN;
+    stats
+        .as_ref()
+        .filter(|s| s.window_secs > 1.0)
+        .map(|s| {
+            // A very short window (Twitch serves a ~6 s stitched playlist at
+            // the start of an ad-stitched session) needs extra headroom so the
+            // initial load survives until the ad-block watcher can switch us to
+            // the clean 30 s stream. Normal windows keep the tight margin.
+            let margin = if s.window_secs < 12.0 {
+                margin.max(s.window_secs * 0.5)
+            } else {
+                margin
+            };
+            format!("{:.3}", (s.window_secs - margin).max(0.0))
+        })
+}
+
+/// Loads a stream into mpv, passing `start=<near playlist end>` as a per-file
+/// option in low-latency mode so reloads jump to the newest playlist window.
+fn load_stream(
+    api: &MpvApi,
+    handle: *mut c_void,
+    url: &str,
+    low_latency: bool,
+    baseline: &Option<MediaStats>,
+) -> bool {
+    if low_latency
+        && let Some(start) = start_option(baseline)
+    {
+        let opt = format!("start={start}");
+        if run_command(api, handle, &["loadfile", url, "replace", "-1", &opt]) {
+            return true;
+        }
+    }
+    run_command(api, handle, &["loadfile", url, "replace"])
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn run(
     http: reqwest::blocking::Client,
@@ -268,6 +326,7 @@ pub fn run(
     commands: Receiver<PlayerCommand>,
     stop: Arc<AtomicBool>,
     paused: Arc<AtomicBool>,
+    low_latency: bool,
     ctx: egui::Context,
 ) -> Result<(), String> {
     let api = load_mpv()?;
@@ -347,7 +406,6 @@ pub fn run(
     // which moves HLS `time-pos` onto an absolute timeline and breaks the
     // playlist-based live-delay clock.
     set_opt(&api, handle.raw, "cache-pause", "no");
-    set_opt(&api, handle.raw, "demuxer-lavf-o-add", "fflags=+nobuffer");
     set_opt(&api, handle.raw, "demuxer-lavf-analyzeduration", "0.1");
     set_opt(&api, handle.raw, "video-latency-hacks", "yes");
     set_opt(&api, handle.raw, "osc", "no");
@@ -358,9 +416,27 @@ pub fn run(
     set_opt(&api, handle.raw, "audio-display", "no");
     set_opt(&api, handle.raw, "ytdl", "no");
     set_opt(&api, handle.raw, "cache", "yes");
-    set_opt(&api, handle.raw, "demuxer-max-bytes", "4MiB");
-    set_opt(&api, handle.raw, "demuxer-max-back-bytes", "0");
-    set_opt(&api, handle.raw, "demuxer-readahead-secs", "3");
+    if low_latency {
+        // Low-latency profile: open the newest HLS segment, jump close to the
+        // end of the playlist window, then keep just enough forward buffer to
+        // prefetch the next segments without stalling at the live edge.
+        set_opt(
+            &api,
+            handle.raw,
+            "demuxer-lavf-o",
+            "fflags=+nobuffer,live_start_index=-1",
+        );
+        set_opt(&api, handle.raw, "cache-secs", "6");
+        set_opt(&api, handle.raw, "demuxer-max-bytes", "12MiB");
+        set_opt(&api, handle.raw, "demuxer-max-back-bytes", "0");
+        set_opt(&api, handle.raw, "demuxer-readahead-secs", "6");
+    } else {
+        // Buffered profile: the original smaller cache, tuned for RAM use.
+        set_opt(&api, handle.raw, "demuxer-lavf-o-add", "fflags=+nobuffer");
+        set_opt(&api, handle.raw, "demuxer-max-bytes", "4MiB");
+        set_opt(&api, handle.raw, "demuxer-max-back-bytes", "0");
+        set_opt(&api, handle.raw, "demuxer-readahead-secs", "3");
+    }
     set_opt(&api, handle.raw, "vd-lavc-threads", "2");
     // Let mpv drop late video frames in the VO instead of building an A/V
     // backlog, while audio stays the sync master.
@@ -392,7 +468,7 @@ pub fn run(
         return Err("mpv_initialize failed".to_string());
     }
 
-    if !run_command(&api, handle.raw, &["loadfile", &variant.url, "replace"]) {
+    if !load_stream(&api, handle.raw, &variant.url, low_latency, &baseline) {
         emit(PlayerEvent::Error(
             "mpv could not open this stream.".to_string(),
         ));
@@ -405,6 +481,12 @@ pub fn run(
     let mut ad_hidden = watcher.state().fallback;
     let mut next_poll = Instant::now() + Duration::from_millis(1500);
     let mut next_telemetry = Instant::now() + Duration::from_millis(500);
+    let mut next_low_latency = Instant::now() + Duration::from_millis(250);
+    let mut catching_up = false;
+    let mut applied_speed = 1.0_f64;
+    let mut playing_since: Option<Instant> = None;
+    let mut retry_at: Option<Instant> = None;
+    let mut end_retries = 0u32;
 
     loop {
         if stop.load(Ordering::SeqCst) {
@@ -462,11 +544,27 @@ pub fn run(
             }
         }
 
+        if retry_at.is_some_and(|at| Instant::now() >= at) {
+            retry_at = None;
+            // Refresh the delay-clock baseline so a low-latency reload starts
+            // near the current live edge rather than the stale snapshot.
+            if let Some(stats) =
+                adblock::fetch_stats(&http, watcher.active_variant().url.as_str())
+            {
+                baseline = Some(stats);
+            }
+            need_reload = true;
+        }
+
         if need_reload {
             let url = watcher.active_variant().url.clone();
-            if run_command(&api, handle.raw, &["loadfile", &url, "replace"]) {
+            if load_stream(&api, handle.raw, &url, low_latency, &baseline) {
                 reload_pending = true;
                 announced_playing = false;
+                catching_up = false;
+                applied_speed = 1.0;
+                playing_since = None;
+                set_prop_str(&api, handle.raw, "speed", "1.0");
                 set_prop_flag(&api, handle.raw, "pause", paused.load(Ordering::SeqCst));
                 set_prop_flag(&api, handle.raw, "mute", applied_mute || ad_hidden);
                 emit(PlayerEvent::Status {
@@ -480,6 +578,64 @@ pub fn run(
             }
         }
 
+        if low_latency && Instant::now() >= next_low_latency {
+            next_low_latency = Instant::now() + Duration::from_millis(250);
+            let catchup_start = LOW_LATENCY_CATCHUP_START;
+            let catchup_stop = LOW_LATENCY_CATCHUP_STOP;
+            let catchup_speed = LOW_LATENCY_SPEED;
+            let warmup = LOW_LATENCY_CATCHUP_WARMUP;
+            let cache_start = LOW_LATENCY_CATCHUP_START_CACHE;
+            let cache_stop = LOW_LATENCY_CATCHUP_STOP_CACHE;
+            let cache = get_prop_f64(&api, handle.raw, "demuxer-cache-duration").unwrap_or(0.0);
+            let behind = match (
+                &baseline,
+                get_prop_f64(&api, handle.raw, "time-pos").filter(|pos| *pos >= 0.0),
+            ) {
+                (Some(stats), Some(pos)) => stats.behind(pos),
+                _ => None,
+            };
+            let playing = announced_playing
+                && !reload_pending
+                && !paused.load(Ordering::SeqCst)
+                && !watcher.state().fallback;
+            if playing {
+                if catching_up {
+                    // Never outrun the forward buffer: if it drains, fall back
+                    // to real-time playback and let it refill before resuming.
+                    if behind.is_none_or(|b| {
+                        b <= catchup_stop
+                            || b > LOW_LATENCY_MAX_CATCHUP_BEHIND
+                            || cache < cache_stop
+                    }) {
+                        catching_up = false;
+                    }
+                } else if let Some(b) = behind
+                    && b > catchup_start
+                    && b <= LOW_LATENCY_MAX_CATCHUP_BEHIND
+                    && cache >= cache_start
+                    && playing_since.is_some_and(|t| t.elapsed().as_secs_f64() >= warmup)
+                {
+                    catching_up = true;
+                }
+            } else {
+                catching_up = false;
+            }
+            let speed = if catching_up {
+                catchup_speed
+            } else {
+                1.0
+            };
+            if (speed - applied_speed).abs() > 0.001 {
+                applied_speed = speed;
+                set_prop_str(&api, handle.raw, "speed", &format!("{speed:.2}"));
+                if log_ad {
+                    eprintln!(
+                        "[low-latency] catchup={catching_up} speed={speed:.2} behind={behind:?} cache={cache:.2}"
+                    );
+                }
+            }
+        }
+
         let ev_ptr = unsafe { (api.wait_event)(handle.raw, 0.05) };
         if !ev_ptr.is_null() {
             let ev = unsafe { &*ev_ptr };
@@ -487,7 +643,8 @@ pub fn run(
                 MPV_EVENT_NONE => {}
                 MPV_EVENT_SHUTDOWN => break,
                 MPV_EVENT_START_FILE => {
-                    reload_pending = false;
+                    reload_pending = true;
+                    playing_since = None;
                     emit(PlayerEvent::Status {
                         state: "buffering".to_string(),
                         detail: format!("BUFFERING {}", active_label.to_uppercase()),
@@ -495,8 +652,10 @@ pub fn run(
                 }
                 MPV_EVENT_FILE_LOADED | MPV_EVENT_PLAYBACK_RESTART => {
                     reload_pending = false;
+                    end_retries = 0;
                     if !announced_playing || ev.event_id == MPV_EVENT_FILE_LOADED {
                         announced_playing = true;
+                        playing_since.get_or_insert(Instant::now());
                         set_prop_flag(&api, handle.raw, "pause", paused.load(Ordering::SeqCst));
                         set_prop_flag(&api, handle.raw, "mute", applied_mute || ad_hidden);
                         emit(PlayerEvent::Status {
@@ -530,10 +689,39 @@ pub fn run(
                     }
                 }
                 MPV_EVENT_END_FILE => {
-                    if reload_pending {
-                        // The file we asked mpv to replace stopped; the new
-                        // load is on its way. Not an error.
-                        reload_pending = false;
+                    // `mpv_event_end_file.reason` is the first field of the
+                    // event's data struct: 0 EOF, 2 STOP (replaced by our
+                    // `loadfile`), 3 QUIT, 4 ERROR, 5 REDIRECT.
+                    let reason = if ev.data.is_null() {
+                        -1
+                    } else {
+                        unsafe { *(ev.data as *const c_int) }
+                    };
+                    if reason == 2 {
+                        // The old file was stopped because we asked mpv to
+                        // load another one. This can arrive after the new
+                        // file's START_FILE, so never treat it as a failure.
+                        continue;
+                    }
+                    if reason == 3 {
+                        break;
+                    }
+                    // The active live file ended (EOF, open error, redirect
+                    // loop). Live streams should keep going: refresh the
+                    // baseline and retry a few times before surfacing an error.
+                    if end_retries < 3 && !stop.load(Ordering::SeqCst) {
+                        end_retries += 1;
+                        if log_ad {
+                            eprintln!(
+                                "[low-latency] stream ended (reason={reason} err={}), retry {end_retries}/3",
+                                ev.error
+                            );
+                        }
+                        reload_pending = true;
+                        catching_up = false;
+                        applied_speed = 1.0;
+                        playing_since = None;
+                        retry_at = Some(Instant::now() + Duration::from_millis(350));
                     } else {
                         if ev.error < 0 {
                             emit(PlayerEvent::Error(

@@ -324,7 +324,7 @@ pub fn draw_chat_rail(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
             // Right icon toggles: badges, timestamps, text size.
             let opt_size = 26.0;
             let opt_y = row_center - opt_size * 0.5;
-            let mut opt_x = content.right() - 14.0 - (opt_size * 3.0 + 4.0 * 2.0);
+            let mut opt_x = content.right() - 14.0 - (opt_size * 4.0 + 4.0 * 3.0);
 
             let badges = ui
                 .scope_builder(
@@ -371,10 +371,57 @@ pub fn draw_chat_rail(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
             if text_size.clicked() {
                 watch.chat.size = watch.chat.size.next();
             }
+            opt_x += opt_size + 4.0;
+
+            // Login button (shown when no OAuth token is configured).
+            let has_token = !app.oauth_token.is_empty();
+            let login_rect = Rect::from_min_size(pos2(opt_x, opt_y), Vec2::splat(opt_size));
+            let login_resp = ui
+                .scope_builder(
+                    UiBuilder::new()
+                        .max_rect(login_rect)
+                        .layout(Layout::left_to_right(Align::Center))
+                        .id_salt("chat-opt-login"),
+                    |ui| {
+                        if has_token {
+                            theme::icon_button(
+                                ui,
+                                Icon::Check,
+                                opt_size,
+                                theme::ButtonKind::Ghost,
+                            )
+                        } else {
+                            theme::icon_button(
+                                ui,
+                                Icon::Alert,
+                                opt_size,
+                                theme::ButtonKind::Ghost,
+                            )
+                        }
+                    },
+                )
+                .inner;
+            let login_resp = if has_token {
+                tooltip_exact(login_resp, "OAuth token connected")
+            } else {
+                tooltip_exact(login_resp, "Login to send chat")
+            };
+            if login_resp.clicked() {
+                app.oauth_dialog_open = true;
+                app.oauth_error.clear();
+                app.ctx.request_repaint();
+            }
 
             // --- Footer (28 px) -------------------------------------------
             let footer_top = content.bottom() - 28.0;
-            let body_bottom = footer_top;
+            // The send composer lives inside the chat rail, above the footer,
+            // and only on the CHAT tab. Reserving its height keeps it from
+            // overlapping the transcript, the INFO tab, or the stream area.
+            let composer_visible = watch.chat_tab == ChatTab::Chat
+                && !app.oauth_token.is_empty()
+                && watch.chat.state == "connected";
+            let composer_h = if composer_visible { 34.0 } else { 0.0 };
+            let body_bottom = footer_top - composer_h;
             let footer_hit = Rect::from_min_size(
                 pos2(content.left(), footer_top),
                 vec2(content.width(), 28.0),
@@ -419,6 +466,18 @@ pub fn draw_chat_rail(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
                 ChatTab::Info => {
                     draw_info_tab(&painter, body, watch, app);
                 }
+            }
+            if composer_visible {
+                let composer_rect = Rect::from_min_max(
+                    pos2(content.left(), body_bottom),
+                    pos2(content.right(), footer_top),
+                );
+                let mut composer_ui = ui.new_child(
+                    UiBuilder::new()
+                        .max_rect(composer_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                app.draw_chat_composer(&mut composer_ui, composer_rect);
             }
         });
 }

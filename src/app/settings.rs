@@ -47,6 +47,7 @@ impl LurkrApp {
         let mut chat_size = self.chat_size;
         let mut default_quality = self.default_quality.clone();
         let mut default_muted = self.default_muted;
+        let mut low_latency = self.low_latency;
         let mut auto_refresh = self.auto_refresh;
         let mut frame_debug = self.frame_debug;
         let adblock_on = crate::adblock::enabled_from_env();
@@ -190,6 +191,16 @@ impl LurkrApp {
                                     row_divider(ui);
                                     if toggle_row(
                                         ui,
+                                        "settings-low-latency",
+                                        "Low latency mode",
+                                        "Start near the live edge and keep delay around 2s, like Twitch.",
+                                        low_latency,
+                                    ) {
+                                        low_latency = !low_latency;
+                                    }
+                                    row_divider(ui);
+                                    if toggle_row(
+                                        ui,
                                         "settings-default-muted",
                                         "Start streams muted",
                                         "Begin newly opened channels with audio muted.",
@@ -305,8 +316,19 @@ impl LurkrApp {
         self.chat_size = chat_size;
         self.default_quality = default_quality;
         self.default_muted = default_muted;
+        let latency_changed = low_latency != self.low_latency;
+        self.low_latency = low_latency;
         self.auto_refresh = auto_refresh;
         self.frame_debug = frame_debug;
+
+        // Apply a latency-profile change to the stream that is still running
+        // (suspended into the miniplayer while Settings is open) right away.
+        if latency_changed
+            && let Some(mut watch) = self.suspended_watch.take()
+        {
+            self.restart_stream(&mut watch, None);
+            self.suspended_watch = Some(watch);
+        }
 
         if chat_toggled {
             self.toggle_chat();
@@ -493,4 +515,63 @@ fn keycap(ui: &mut Ui, label: &str) {
         galley,
         theme::CREAM,
     );
+}
+
+// ---------------------------------------------------------------------------
+// Persistence — session preferences saved to disk on exit, restored on start.
+// Stored next to favorites at %APPDATA%\LurkR\settings.json (Windows).
+// ---------------------------------------------------------------------------
+
+use serde::{Deserialize, Serialize};
+use std::fs;
+use std::path::PathBuf;
+
+/// Preferences that survive closing and reopening the app.
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct PersistentSettings {
+    pub low_latency: bool,
+    pub default_quality: String,
+    pub default_muted: bool,
+    pub chat_enabled: bool,
+    pub chat_badges: bool,
+    pub chat_timestamps: bool,
+    pub chat_size: String,
+    pub auto_refresh: bool,
+    pub frame_debug: bool,
+    /// Twitch OAuth token for sending chat (`chat:edit` + `chat:read` scopes).
+    /// Stored in settings.json — treat as user-private, never logged.
+    pub oauth_token: String,
+    /// Twitch login that owns `oauth_token` (sent as IRC NICK).
+    pub oauth_username: String,
+    /// Client ID that issued `oauth_token` (from the Chatterino login code).
+    pub oauth_client_id: String,
+}
+
+fn settings_path() -> PathBuf {
+    if let Some(appdata) = std::env::var_os("APPDATA") {
+        PathBuf::from(appdata).join("LurkR").join("settings.json")
+    } else {
+        PathBuf::from("settings.json")
+    }
+}
+
+/// Loads persisted preferences, or defaults when no file exists yet.
+pub fn load_settings() -> PersistentSettings {
+    fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+/// Writes persisted preferences. Best-effort: a write failure is silently
+/// ignored so a read-only config drive or locked file never crashes exit.
+pub fn save_settings(settings: &PersistentSettings) {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = fs::write(&path, json);
+    }
 }
