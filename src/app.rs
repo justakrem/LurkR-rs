@@ -37,6 +37,7 @@ const DIRECTORY_CHANNELS: usize = 24;
 const DIRECTORY_CATEGORIES: usize = 12;
 const DIRECTORY_REFRESH: Duration = Duration::from_secs(60);
 const INFO_REFRESH: Duration = Duration::from_secs(60);
+const OFFLINE_REFRESH: Duration = Duration::from_secs(15);
 const HOME_TITLE: &str = "LURKR // NATIVE";
 const TOAST_LIFETIME: Duration = Duration::from_secs(4);
 
@@ -226,6 +227,9 @@ struct Watch {
     chat: ChatView,
     playback: Option<Playback>,
     playing: bool,
+    /// True while the channel is offline. Playback stops and the offline
+    /// slate replaces the player until the info poller reports it live again.
+    offline: bool,
     volume: f32,
     muted: bool,
     qualities: Vec<QualityOption>,
@@ -278,6 +282,11 @@ pub struct LurkrApp {
     chat_size: ChatSize,
     default_quality: String,
     default_muted: bool,
+    /// Last volume level set in the player (0.0..=1.0), persisted across
+    /// launches and applied to every newly opened channel.
+    volume: f32,
+    /// Debounced settings write after a volume slider change.
+    volume_save_at: Option<Instant>,
     low_latency: bool,
     auto_refresh: bool,
     sidebar_open: bool,
@@ -293,8 +302,20 @@ pub struct LurkrApp {
     oauth_token: String,
     /// Twitch login that owns `oauth_token` (sent as IRC NICK).
     oauth_username: String,
+    /// Twitch display name shown beside the avatar in the topbar.
+    oauth_display_name: String,
+    /// Twitch profile image URL for the signed-in account.
+    oauth_avatar_url: String,
     /// Client ID that issued `oauth_token` (from the Chatterino login code).
     oauth_client_id: String,
+    /// In-flight background profile lookup for a restored login.
+    profile_lookup: Option<Receiver<Option<TwitchUserProfile>>>,
+    /// Prevents retrying a failed/missing profile lookup every frame.
+    profile_attempted: bool,
+    /// Egui fallback account menu (used only without the native popup menu).
+    account_menu_open: bool,
+    /// Topbar account button rect, used to anchor the account menu.
+    account_btn_rect: Option<Rect>,
     /// OAuth login dialog is open (waiting for the user to paste a login code).
     oauth_dialog_open: bool,
     oauth_input: String,
@@ -322,6 +343,9 @@ pub struct LurkrApp {
     view: View,
     suspended_watch: Option<Box<Watch>>,
     fullscreen: bool,
+    /// Windowed theater mode: hides the chat rail and gives the player the
+    /// full window width. Fullscreen supersedes it without clearing it.
+    theater: bool,
     cursor_hidden: bool,
     quality_menu_open: bool,
     quality_menu_sel: usize,
@@ -552,6 +576,8 @@ impl LurkrApp {
             },
             default_quality: saved.default_quality,
             default_muted: saved.default_muted,
+            volume: saved.volume,
+            volume_save_at: None,
             low_latency: saved.low_latency,
             auto_refresh: saved.auto_refresh,
             sidebar_open: false,
@@ -566,7 +592,13 @@ impl LurkrApp {
                 || std::env::var_os("LURKR_DEBUG_STATS").is_some(),
             oauth_token: saved.oauth_token,
             oauth_username: saved.oauth_username,
+            oauth_display_name: saved.oauth_display_name,
+            oauth_avatar_url: saved.oauth_avatar_url,
             oauth_client_id: saved.oauth_client_id,
+            profile_lookup: None,
+            profile_attempted: false,
+            account_menu_open: false,
+            account_btn_rect: None,
             oauth_dialog_open: false,
             oauth_input: String::new(),
             oauth_error: String::new(),
@@ -599,6 +631,7 @@ impl LurkrApp {
             view: View::Home,
             suspended_watch: None,
             fullscreen: false,
+            theater: false,
             cursor_hidden: false,
             quality_menu_open: false,
             quality_menu_sel: 0,
@@ -798,6 +831,23 @@ impl LurkrApp {
         self.set_cursor_hidden(false);
     }
 
+    fn set_theater(&mut self, enabled: bool) {
+        let enabled = enabled && !self.fullscreen;
+        if self.theater == enabled {
+            return;
+        }
+        self.theater = enabled;
+        if enabled {
+            self.quality_menu_open = false;
+            self.quality_menu_just_opened = false;
+            // Theater owns the full window width; the channels sidebar is a
+            // separate rail, so close it while theater is active.
+            self.sidebar_open = false;
+            self.sidebar_next_refresh = None;
+        }
+        self.ctx.request_repaint();
+    }
+
     fn set_fullscreen(&mut self, fullscreen: bool) {
         if self.fullscreen == fullscreen {
             return;
@@ -849,6 +899,7 @@ impl LurkrApp {
             self.stop_watch_resources(&mut old);
         }
         self.exit_fullscreen();
+        self.theater = false;
         self.quality_menu_open = false;
         self.quality_menu_just_opened = false;
         self.ctx
@@ -877,7 +928,8 @@ impl LurkrApp {
             chat,
             playback: None,
             playing: true,
-            volume: 0.8,
+            offline: false,
+            volume: self.volume.clamp(0.0, 1.0),
             muted: self.default_muted,
             qualities: Vec::new(),
             selected_quality: String::new(),
@@ -959,6 +1011,7 @@ impl LurkrApp {
             self.suspended_watch = Some(watch);
         }
         self.exit_fullscreen();
+        self.theater = false;
         self.quality_menu_open = false;
         self.quality_menu_just_opened = false;
         self.home.open_category();
@@ -976,6 +1029,7 @@ impl LurkrApp {
             View::Category(route) => route.from_watch,
             _ => from_watch,
         };
+        self.theater = false;
         self.home.open_category();
         self.ensure_category(&info, false);
         self.view = View::Category(CategoryRoute { info, from_watch });
@@ -1018,6 +1072,7 @@ impl LurkrApp {
             self.stop_watch_resources(&mut watch);
         }
         self.exit_fullscreen();
+        self.theater = false;
         self.quality_menu_open = false;
         self.home.restore_home();
         self.view = View::Home;
@@ -1037,6 +1092,7 @@ impl LurkrApp {
             self.suspended_watch = Some(watch);
         }
         self.exit_fullscreen();
+        self.theater = false;
         self.quality_menu_open = false;
         self.quality_menu_just_opened = false;
         self.home.restore_home();
@@ -1054,6 +1110,7 @@ impl LurkrApp {
             return;
         }
         self.exit_fullscreen();
+        self.theater = false;
         self.quality_menu_open = false;
         self.home.restore_home();
         self.view = View::Home;
@@ -1088,6 +1145,7 @@ impl LurkrApp {
         let mut watch = self.suspended_watch.take().unwrap();
         self.poll_watch(&mut watch);
         self.sync_watch_audio(&mut watch);
+        let stage_state = stage::stage_of(&watch);
 
         let mut expand = false;
         let mut close = false;
@@ -1117,6 +1175,15 @@ impl LurkrApp {
                     vec2(video_w, video_h),
                 );
                 painter.rect_filled(video_rect, CornerRadius::ZERO, theme::INK0);
+                // The native video child HWND is hit-test transparent, so the
+                // click lands here: clicking the feed expands back to the full
+                // player, same as clicking the channel name.
+                let video_resp = ui
+                    .interact(video_rect, ui.scope_id().with("mini-video"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if video_resp.clicked() {
+                    expand = true;
+                }
                 painter.rect_stroke(
                     video_rect.expand(1.0),
                     CornerRadius::ZERO,
@@ -1125,7 +1192,6 @@ impl LurkrApp {
                 );
 
                 // Position the native video HWND inside the miniplayer well.
-                let stage_state = stage::stage_of(&watch);
                 if stage_state == stage::Stage::Live {
                     if let Some(surface) = &mut self.video_surface {
                         let ppp = ui.ctx().pixels_per_point();
@@ -1186,7 +1252,15 @@ impl LurkrApp {
                 } else {
                     theme::TEXT_HI
                 };
-                painter.circle_filled(pos2(text_left + 4.0, cy - 11.0), 3.5, theme::LIVE);
+                painter.circle_filled(
+                    pos2(text_left + 4.0, cy - 11.0),
+                    3.5,
+                    if stage_state == stage::Stage::Offline {
+                        theme::TEXT_LO
+                    } else {
+                        theme::LIVE
+                    },
+                );
                 let ng = theme::single_galley(
                     &painter,
                     display_name,
@@ -1201,6 +1275,11 @@ impl LurkrApp {
                     .map(|i| i.title.as_str())
                     .filter(|s| !s.is_empty())
                     .unwrap_or(if watch.playing { "Live · click to expand" } else { "Paused · click to expand" });
+                let sub = if stage_state == stage::Stage::Offline {
+                    "Offline - click to expand"
+                } else {
+                    sub
+                };
                 let sg = theme::single_galley(
                     &painter,
                     sub,
@@ -1270,7 +1349,7 @@ impl LurkrApp {
                 }
             });
 
-        if toggle_play {
+        if toggle_play && stage_state != stage::Stage::Offline {
             watch.playing = !watch.playing;
         }
         if toggle_mute {
@@ -1330,6 +1409,7 @@ impl LurkrApp {
         watch.avsync = None;
         watch.bitrate_kbps = None;
         watch.ad = crate::adblock::AdState::default();
+        watch.offline = false;
         watch.error = None;
         watch.status = "connecting".to_string();
         watch.status_detail = format!("RESOLVING /{}", watch.channel);
@@ -1387,19 +1467,52 @@ impl LurkrApp {
             watch.chat.handle(event, &mut self.images);
         }
 
+        let mut resume_after_offline = false;
         while let Ok(result) = watch.info_rx.try_recv() {
             match result {
                 Ok(info) => {
                     if !info.avatar_url.is_empty() {
                         self.images.request(&info.avatar_url, ImageKind::Avatar);
                     }
+                    let was_offline = watch.offline;
+                    let is_live = info.live;
                     watch.info = Some(info);
                     watch.info_error = None;
+                    if is_live {
+                        // The channel came back: restart the player. Chat is
+                        // untouched and stays connected across the transition.
+                        if was_offline {
+                            watch.offline = false;
+                            resume_after_offline = true;
+                        }
+                    } else {
+                        // Offline: stop playback and show the offline slate,
+                        // but keep the IRC chat subscription alive below.
+                        watch.offline = true;
+                        watch.error = None;
+                        watch.status = "offline".to_string();
+                        watch.status_detail = "CHANNEL IS OFFLINE".to_string();
+                        watch.video = None;
+                        watch.behind_live = None;
+                        watch.avsync = None;
+                        watch.bitrate_kbps = None;
+                        watch.applied_audio = None;
+                        if let Some(mut playback) = watch.playback.take() {
+                            playback.stop();
+                        }
+                        clear_video(&self.render);
+                        if self.quality_menu_open {
+                            self.quality_menu_open = false;
+                        }
+                    }
                 }
                 Err(err) => {
                     watch.info_error = Some(err);
                 }
             }
+        }
+        if resume_after_offline {
+            self.restart_stream(watch, None);
         }
 
         let mut latest_frame = None;
@@ -1454,10 +1567,21 @@ impl LurkrApp {
                         watch.ad = telemetry.ad;
                     }
                     PlayerEvent::Error(err) => {
-                        watch.error = Some(err);
-                        watch.status = "error".to_string();
                         watch.video = None;
                         clear_video(&self.render);
+                        // HLS reports an offline channel as a resolve error.
+                        // Treat that as the offline state rather than a
+                        // playback failure so the slate and later auto-resume
+                        // follow the channel-info poller.
+                        if err.to_ascii_lowercase().contains("offline") {
+                            watch.offline = true;
+                            watch.error = None;
+                            watch.status = "offline".to_string();
+                            watch.status_detail = "CHANNEL IS OFFLINE".to_string();
+                        } else {
+                            watch.error = Some(err);
+                            watch.status = "error".to_string();
+                        }
                     }
                 }
             }
@@ -1518,11 +1642,13 @@ impl LurkrApp {
         };
         match prev {
             SettingsPrev::Home => {
+                self.theater = false;
                 self.home.restore_home();
                 self.view = View::Home;
                 self.set_home_title();
             }
             SettingsPrev::Category(route) => {
+                self.theater = false;
                 self.view = View::Category(route);
                 self.set_home_title();
             }
@@ -1535,6 +1661,7 @@ impl LurkrApp {
                         )));
                     self.view = View::Watch(watch);
                 } else {
+                    self.theater = false;
                     self.home.restore_home();
                     self.view = View::Home;
                     self.set_home_title();
@@ -1545,6 +1672,17 @@ impl LurkrApp {
     }
 
     fn toggle_chat(&mut self) {
+        // In theater mode the rail is intentionally hidden. Asking for chat
+        // exits theater instead of toggling chat off underneath it.
+        if self.theater && !self.fullscreen && matches!(self.view, View::Watch(_)) {
+            self.theater = false;
+            if !self.chat_enabled {
+                self.chat_enabled = true;
+                self.sync_chat_subscription();
+            }
+            self.ctx.request_repaint();
+            return;
+        }
         self.chat_enabled = !self.chat_enabled;
         self.sync_chat_subscription();
         self.ctx.request_repaint();
@@ -1753,6 +1891,8 @@ impl LurkrApp {
             self.toggle_chat();
         }
         let toggle_fullscreen = self.key_tapped(Key::F) && matches!(self.view, View::Watch(_));
+        let toggle_theater =
+            self.key_tapped(Key::T) && matches!(self.view, View::Watch(_)) && !self.fullscreen;
         let toggle_pause = self.key_tapped(Key::Space);
         let go_live = self.key_tapped(Key::L);
         if toggle_pause || go_live {
@@ -1782,6 +1922,9 @@ impl LurkrApp {
         }
         if toggle_fullscreen {
             self.set_fullscreen(!self.fullscreen);
+        }
+        if toggle_theater {
+            self.set_theater(!self.theater);
         }
     }
 
@@ -1860,6 +2003,20 @@ impl LurkrApp {
         let debug = self.frame_debug;
         let cpu = self.cpu;
         let ram = self.ram;
+        let has_login = !self.oauth_token.is_empty();
+        let account_name = if self.oauth_display_name.trim().is_empty() {
+            self.oauth_username.clone()
+        } else {
+            self.oauth_display_name.clone()
+        };
+        let account_avatar_url = self.oauth_avatar_url.clone();
+        let account_texture = if has_login && !account_avatar_url.is_empty() {
+            self.images
+                .request(&account_avatar_url, ImageKind::Avatar);
+            self.images.texture(&account_avatar_url).cloned()
+        } else {
+            None
+        };
         let mut input = std::mem::take(&mut self.input);
 
         let mut back_clicked = false;
@@ -1867,6 +2024,8 @@ impl LurkrApp {
         let mut chat_clicked = false;
         let mut settings_clicked = false;
         let mut sidebar_clicked = false;
+        let mut account_clicked = false;
+        let mut account_rect_out: Option<Rect> = None;
         let mut submit = false;
         let sidebar_open = self.sidebar_open;
 
@@ -2071,7 +2230,33 @@ impl LurkrApp {
                     x += 1.0 + 16.0;
                 }
 
-                // Right cluster: CHAT switch (only on Watch) + Settings gear (+ debug readout when enabled).
+                // Right cluster: account button + CHAT switch (only on Watch) +
+                // Settings gear (+ debug readout when enabled).
+                let account_font = theme::font_silks(10.0);
+                let account_name_galley = if has_login {
+                    Some(theme::single_galley(
+                        &painter,
+                        &account_name,
+                        theme::font_vt(20.0),
+                        theme::TEXT_HI,
+                        96.0,
+                    ))
+                } else {
+                    None
+                };
+                let account_w = if has_login {
+                    8.0 + 24.0
+                        + 6.0
+                        + account_name_galley
+                            .as_ref()
+                            .map(|g| g.size().x)
+                            .unwrap_or(0.0)
+                        + 10.0
+                } else {
+                    theme::text_width(&painter, "SIGN IN", account_font.clone()) + 24.0
+                };
+                let account_gap = 8.0;
+                let account_part_w = account_w + account_gap;
                 let chat_label_w =
                     theme::text_width(&painter, "CHAT", theme::font_silks(10.0));
                 let switch_w = 28.0 + 8.0 + 16.0 + 6.0 + chat_label_w;
@@ -2095,15 +2280,103 @@ impl LurkrApp {
                     .unwrap_or(0.0);
                 let settings_btn_w = 32.0;
                 let settings_gap = 8.0;
-                let chat_part_w = if on_watch { switch_w + settings_gap } else { 0.0 };
+                let chat_part_w = account_part_w
+                    + if on_watch { switch_w + settings_gap } else { 0.0 };
                 let cluster_w = chat_part_w
                     + settings_btn_w
                     + if debug { 16.0 + 1.0 + 16.0 + dbg_w } else { 0.0 };
                 let cluster_start = rect.right() - side - cluster_w;
 
+                // Sign-in / account button appears on every view, directly
+                // left of the CHAT toggle on Watch. Signed in it becomes
+                // avatar + display name, and the whole chip opens the account
+                // menu.
+                let account_rect = Rect::from_min_size(
+                    pos2(cluster_start, cy - 16.0),
+                    vec2(account_w, 32.0),
+                );
+                let account_resp = ui.interact(
+                    account_rect,
+                    ui.scope_id().with("topbar-account"),
+                    Sense::click(),
+                );
+                let account_t = ui.ctx().animate_bool_with_time(
+                    account_resp.id.with("hover"),
+                    account_resp.hovered() || account_resp.is_pointer_button_down_on(),
+                    0.09,
+                );
+                let account_radius = CornerRadius::same(theme::R_SM);
+                if account_t > 0.01 {
+                    painter.rect_filled(
+                        account_rect,
+                        account_radius,
+                        theme::alpha(theme::SURFACE2, (account_t * 255.0) as u8),
+                    );
+                    painter.rect_stroke(
+                        account_rect,
+                        account_radius,
+                        Stroke::new(1.0, theme::alpha(theme::LINE2, (account_t * 255.0) as u8)),
+                        StrokeKind::Inside,
+                    );
+                }
+                if has_login {
+                    let avatar_rect = Rect::from_min_size(
+                        pos2(account_rect.left() + 8.0, account_rect.center().y - 12.0),
+                        Vec2::splat(24.0),
+                    );
+                    theme::paint_avatar_in(
+                        &painter,
+                        avatar_rect,
+                        account_texture.as_ref(),
+                        &account_name,
+                        12,
+                    );
+                    if let Some(galley) = account_name_galley {
+                        painter.galley(
+                            pos2(
+                                avatar_rect.right() + 6.0,
+                                account_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            theme::TEXT_HI,
+                        );
+                    }
+                } else {
+                    let label_color = theme::mix(theme::TEXT_MID, theme::TEXT_HI, account_t);
+                    let label = theme::single_galley(
+                        &painter,
+                        "SIGN IN",
+                        account_font.clone(),
+                        label_color,
+                        120.0,
+                    );
+                    painter.galley(
+                        pos2(
+                            account_rect.center().x - label.size().x * 0.5,
+                            account_rect.center().y - label.size().y * 0.5,
+                        ),
+                        label,
+                        label_color,
+                    );
+                }
+                let account_resp = tooltip_exact(
+                    account_resp.on_hover_cursor(CursorIcon::PointingHand),
+                    if has_login {
+                        "Account"
+                    } else {
+                        "Sign in with Twitch"
+                    },
+                );
+                if account_resp.clicked() {
+                    account_clicked = true;
+                    account_rect_out = Some(account_rect);
+                }
+
                 if on_watch {
-                    let switch_rect =
-                        Rect::from_min_size(pos2(cluster_start, cy - 16.0), vec2(switch_w, 32.0));
+                    let switch_rect = Rect::from_min_size(
+                        pos2(cluster_start + account_part_w, cy - 16.0),
+                        vec2(switch_w, 32.0),
+                    );
                     let switch_resp = ui
                         .scope_builder(
                             UiBuilder::new()
@@ -2315,8 +2588,44 @@ impl LurkrApp {
             });
 
         self.input = input;
+        self.account_btn_rect = account_rect_out;
+        if account_clicked {
+            if let Some(rect) = account_rect_out {
+                if has_login {
+                    if crate::popup_menu::available() && self.parent_hwnd != 0 {
+                        let ppp = self.ctx.pixels_per_point();
+                        let x = (rect.left() * ppp).round() as i32;
+                        let y = ((rect.bottom() + 4.0) * ppp).round() as i32;
+                        let items = ["Sign out".to_string()];
+                        if crate::popup_menu::show_at_client(
+                            self.parent_hwnd,
+                            x,
+                            y,
+                            &items,
+                            usize::MAX,
+                        ) == Some(0)
+                        {
+                            self.sign_out();
+                        }
+                    } else {
+                        self.account_menu_open = !self.account_menu_open;
+                    }
+                } else {
+                    self.oauth_dialog_open = true;
+                    self.oauth_error.clear();
+                    self.ctx.request_repaint();
+                }
+            }
+        }
         if sidebar_clicked {
-            self.sidebar_open = !self.sidebar_open;
+            if self.theater && on_watch {
+                // Asking for the channels rail leaves theater and opens it,
+                // mirroring how C exits theater to reveal chat.
+                self.theater = false;
+                self.sidebar_open = true;
+            } else {
+                self.sidebar_open = !self.sidebar_open;
+            }
             if self.sidebar_open {
                 self.refresh_directory(false);
                 self.sidebar_next_refresh =
@@ -2429,12 +2738,18 @@ impl LurkrApp {
         if self.fullscreen {
             stage::draw_fullscreen(self, ui, &mut watch);
         } else {
-            if self.chat_enabled {
+            if self.chat_enabled && !self.theater {
                 watch::draw_chat_rail(self, ui, &mut watch);
             }
             watch::draw_windowed(self, ui, &mut watch);
         }
         self.sync_watch_audio(&mut watch);
+        // The volume slider edits the watch directly; mirror it into the
+        // global preference and persist shortly after the drag ends.
+        if (watch.volume - self.volume).abs() > 0.0005 {
+            self.volume = watch.volume.clamp(0.0, 1.0);
+            self.volume_save_at = Some(Instant::now() + Duration::from_millis(350));
+        }
         self.chat_badges = watch.chat.badges;
         self.chat_timestamps = watch.chat.timestamps;
         self.chat_size = watch.chat.size;
@@ -2620,6 +2935,91 @@ impl LurkrApp {
                 }
             }
             self.ctx.request_repaint();
+        }
+    }
+
+    /// Minimal egui account menu fallback (used only when the native Win32
+    /// popup menu is unavailable, e.g. without a parent HWND).
+    fn draw_account_popup(&mut self, ctx: &Context) {
+        if !self.account_menu_open {
+            return;
+        }
+        let Some(btn_rect) = self.account_btn_rect else {
+            self.account_menu_open = false;
+            return;
+        };
+        let popup_w = 160.0;
+        let popup_h = 42.0;
+        let screen = ctx.content_rect();
+        let x = (btn_rect.right() - popup_w).clamp(
+            screen.left() + 6.0,
+            (screen.right() - popup_w - 6.0).max(screen.left() + 6.0),
+        );
+        let y = btn_rect.bottom() + 4.0;
+        let popup_rect = Rect::from_min_size(pos2(x, y), vec2(popup_w, popup_h));
+        let outside = ctx.input(|input| {
+            input.key_pressed(Key::Escape)
+                || (input.pointer.any_click()
+                    && input.pointer.interact_pos().is_some_and(|pos| {
+                        !popup_rect.contains(pos) && !btn_rect.contains(pos)
+                    }))
+        });
+        if outside {
+            self.account_menu_open = false;
+            return;
+        }
+        let mut clicked = false;
+        egui::Area::new(Id::new("lurkr-account-popup"))
+            .order(Order::Foreground)
+            .fixed_pos(popup_rect.min)
+            .show(ctx, |ui| {
+                let (rect, _) = ui.allocate_exact_size(popup_rect.size(), Sense::hover());
+                let painter = ui.painter();
+                theme::hard_shadow(painter, rect, theme::R_CARD);
+                painter.rect_filled(rect, CornerRadius::same(theme::R_CARD), theme::SURFACE2);
+                painter.rect_stroke(
+                    rect,
+                    CornerRadius::same(theme::R_CARD),
+                    Stroke::new(1.0, theme::LINE3),
+                    StrokeKind::Inside,
+                );
+                let pad = 5.0;
+                let row = Rect::from_min_size(
+                    pos2(rect.left() + pad, rect.top() + pad),
+                    vec2(rect.width() - pad * 2.0, rect.height() - pad * 2.0),
+                );
+                let resp =
+                    ui.interact(row, ui.scope_id().with("account-signout"), Sense::click());
+                let t = ui
+                    .ctx()
+                    .animate_bool_with_time(resp.id.with("hover"), resp.hovered(), 0.09);
+                if t > 0.01 {
+                    painter.rect_filled(
+                        row,
+                        CornerRadius::same(6),
+                        theme::mix(theme::SURFACE2, theme::SURFACE3, t),
+                    );
+                }
+                let fg = theme::mix(theme::TEXT_HI, Color32::WHITE, t);
+                let label = theme::single_galley(
+                    painter,
+                    "Sign out",
+                    theme::font_vt(20.0),
+                    fg,
+                    row.width() - 20.0,
+                );
+                painter.galley(
+                    pos2(row.left() + 10.0, row.center().y - label.size().y * 0.5),
+                    label,
+                    fg,
+                );
+                if resp.clicked() {
+                    clicked = true;
+                }
+            });
+        if clicked {
+            self.account_menu_open = false;
+            self.sign_out();
         }
     }
 
@@ -3044,36 +3444,6 @@ impl LurkrApp {
             });
     }
 
-    /// Looks up the Twitch login that owns `token` through Helix `/users`.
-    /// Used only when a bare token (not the full Chatterino login code) is
-    /// pasted, because the IRC `NICK` must match the authenticated account.
-    fn lookup_twitch_login(&self, token: &str, client_id: &str) -> Option<String> {
-        #[derive(serde::Deserialize)]
-        struct UserEntry {
-            login: String,
-        }
-        #[derive(serde::Deserialize)]
-        struct UsersResponse {
-            data: Vec<UserEntry>,
-        }
-        let resp = self
-            .http
-            .get("https://api.twitch.tv/helix/users")
-            .header("Client-ID", client_id)
-            .bearer_auth(token)
-            .timeout(Duration::from_secs(8))
-            .send()
-            .ok()?;
-        if !resp.status().is_success() {
-            return None;
-        }
-        let body: UsersResponse = resp.json().ok()?;
-        body.data
-            .first()
-            .map(|user| user.login.trim().to_ascii_lowercase())
-            .filter(|login| !login.is_empty())
-    }
-
     /// Submits the login code pasted from chatterino.com/client_login.
     fn submit_oauth_token(&mut self) {
         let mut creds = parse_login_code(&self.oauth_input);
@@ -3093,51 +3463,127 @@ impl LurkrApp {
         } else {
             creds.client_id.trim().to_string()
         };
-        if creds.username.trim().is_empty() {
-            match self.lookup_twitch_login(&creds.token, &client_id) {
-                Some(login) => creds.username = login,
-                None => {
-                    self.oauth_error = "Could not read the login code. Paste the whole code shown on chatterino.com/client_login (username=...;user_id=...;client_id=...;oauth_token=...;).".to_string();
-                    return;
-                }
-            }
-        }
+        let profile = fetch_twitch_user(&self.http, &creds.token, &client_id);
+        let username = if !creds.username.trim().is_empty() {
+            creds.username.trim().to_ascii_lowercase()
+        } else if let Some(profile) = &profile {
+            profile.login.clone()
+        } else {
+            self.oauth_error = "Could not read the login code. Paste the whole code shown on chatterino.com/client_login (username=...;user_id=...;client_id=...;oauth_token=...;).".to_string();
+            return;
+        };
         self.oauth_token = creds.token;
-        self.oauth_username = creds.username;
+        self.oauth_username = username;
         self.oauth_client_id = client_id;
+        self.oauth_display_name = profile
+            .as_ref()
+            .map(|profile| profile.display_name.clone())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| self.oauth_username.clone());
+        self.oauth_avatar_url = profile
+            .map(|profile| profile.profile_image_url)
+            .unwrap_or_default();
+        if !self.oauth_avatar_url.is_empty() {
+            self.images
+                .request(&self.oauth_avatar_url, ImageKind::Avatar);
+        }
+        self.profile_lookup = None;
+        self.profile_attempted = true;
+        self.account_menu_open = false;
         self.oauth_input.clear();
         self.oauth_error.clear();
         self.oauth_dialog_open = false;
         self.last_send = None;
         self.send_queue.clear();
         // Persist immediately.
-        settings::save_settings(&settings::PersistentSettings {
-            low_latency: self.low_latency,
-            default_quality: self.default_quality.clone(),
-            default_muted: self.default_muted,
-            chat_enabled: self.chat_enabled,
-            chat_badges: self.chat_badges,
-            chat_timestamps: self.chat_timestamps,
-            chat_size: match self.chat_size {
-                ChatSize::Small => "S",
-                ChatSize::Large => "L",
-                ChatSize::Medium => "M",
-            }
-            .to_string(),
-            auto_refresh: self.auto_refresh,
-            frame_debug: self.frame_debug,
-            oauth_token: self.oauth_token.clone(),
-            oauth_username: self.oauth_username.clone(),
-            oauth_client_id: self.oauth_client_id.clone(),
-        });
+        self.save_settings_now();
         // Reconnect chat sessions so they authenticate with the new token.
+        self.reconnect_chat();
+        self.ctx.request_repaint();
+    }
+
+    /// Clears the stored Twitch login and returns chat to read-only mode.
+    fn sign_out(&mut self) {
+        self.oauth_token.clear();
+        self.oauth_username.clear();
+        self.oauth_display_name.clear();
+        self.oauth_avatar_url.clear();
+        self.oauth_client_id.clear();
+        self.oauth_input.clear();
+        self.oauth_error.clear();
+        self.oauth_dialog_open = false;
+        self.profile_lookup = None;
+        self.profile_attempted = false;
+        self.account_menu_open = false;
+        self.send_queue.clear();
+        self.last_send = None;
+        self.save_settings_now();
+        self.reconnect_chat();
+        self.ctx.request_repaint();
+    }
+
+    /// Stops and restarts the active chat subscriptions (used after login or
+    /// sign-out so IRC reconnects with the new credentials immediately).
+    fn reconnect_chat(&mut self) {
         if self.chat_enabled {
             self.chat_enabled = false;
             self.sync_chat_subscription();
             self.chat_enabled = true;
             self.sync_chat_subscription();
         }
-        self.ctx.request_repaint();
+    }
+
+    /// Called each frame: completes a background profile lookup and starts one
+    /// for logins restored from older settings files without an avatar URL.
+    fn poll_auth_profile(&mut self) {
+        if let Some(rx) = &self.profile_lookup {
+            match rx.try_recv() {
+                Ok(result) => {
+                    self.profile_lookup = None;
+                    if let Some(profile) = result
+                        && (self.oauth_username.is_empty()
+                            || profile.login.eq_ignore_ascii_case(&self.oauth_username))
+                    {
+                        if self.oauth_username.is_empty() {
+                            self.oauth_username = profile.login.clone();
+                        }
+                        if !profile.display_name.is_empty() {
+                            self.oauth_display_name = profile.display_name;
+                        }
+                        if !profile.profile_image_url.is_empty() {
+                            self.oauth_avatar_url = profile.profile_image_url;
+                            self.images
+                                .request(&self.oauth_avatar_url, ImageKind::Avatar);
+                        }
+                        self.save_settings_now();
+                    }
+                }
+                Err(crossbeam_channel::TryRecvError::Empty) => {}
+                Err(crossbeam_channel::TryRecvError::Disconnected) => {
+                    self.profile_lookup = None;
+                }
+            }
+        }
+        if self.oauth_token.is_empty() {
+            self.profile_attempted = false;
+        } else if !self.profile_attempted
+            && self.profile_lookup.is_none()
+            && self.oauth_avatar_url.is_empty()
+        {
+            self.profile_attempted = true;
+            let (tx, rx) = unbounded();
+            let http = self.http.clone();
+            let token = self.oauth_token.clone();
+            let client_id = if self.oauth_client_id.trim().is_empty() {
+                Self::CHATTERINO_CLIENT_ID.to_string()
+            } else {
+                self.oauth_client_id.clone()
+            };
+            std::thread::spawn(move || {
+                let _ = tx.send(fetch_twitch_user(&http, &token, &client_id));
+            });
+            self.profile_lookup = Some(rx);
+        }
     }
 
     // ---------------------------------------------------------------------------
@@ -3199,18 +3645,26 @@ impl LurkrApp {
             ),
             StrokeKind::Inside,
         );
+        // Fit the TextEdit's inner margins to a single text row so its box
+        // stays inside the 28 px field (the background/border are painted
+        // above by us, so the edit itself stays transparent).
+        let input_font = theme::font_vt(17.0);
+        let row_h = painter
+            .layout_no_wrap("Ag".to_string(), input_font.clone(), theme::TEXT_HI)
+            .size()
+            .y;
+        let v_pad = (((28.0 - row_h) * 0.5).floor().max(0.0) as i8).min(8);
+        // With a custom frame, egui ignores `TextEdit::margin`, so the
+        // horizontal/vertical padding must live on the frame's inner margin.
+        let input_frame =
+            egui::Frame::NONE.inner_margin(egui::Margin::symmetric(10, v_pad));
         let text_edit = egui::TextEdit::singleline(&mut self.chat_composer)
             .id(input_id)
-            .font(theme::font_vt(17.0))
+            .font(input_font)
             .text_color(theme::TEXT_HI)
-            .background_color(if input_focused {
-                theme::INK0
-            } else {
-                theme::SURFACE2
-            })
-            .frame(egui::Frame::NONE)
-            .margin(egui::Margin::same(8))
-            .desired_width(inner_w - 16.0);
+            .frame(input_frame)
+            .vertical_align(egui::Align::Center)
+            .desired_width(inner_w - 20.0);
         let painter_after = painter.clone();
         let _ = ui.put(input_rect, text_edit);
         if self.chat_composer.chars().count() > 500 {
@@ -3409,7 +3863,7 @@ impl LurkrApp {
                         delay = 250;
                     }
                 }
-                stage::Stage::Paused | stage::Stage::Error => {}
+                stage::Stage::Paused | stage::Stage::Error | stage::Stage::Offline => {}
             }
             if self.fullscreen
                 && matches!(stage_state, stage::Stage::Paused)
@@ -3433,6 +3887,39 @@ impl LurkrApp {
 // eframe App
 // ---------------------------------------------------------------------------
 
+impl LurkrApp {
+    /// Persists session preferences to disk when the app exits so they are
+    /// restored on the next launch.
+    fn persistent_settings(&self) -> settings::PersistentSettings {
+        settings::PersistentSettings {
+            low_latency: self.low_latency,
+            default_quality: self.default_quality.clone(),
+            default_muted: self.default_muted,
+            volume: self.volume,
+            chat_enabled: self.chat_enabled,
+            chat_badges: self.chat_badges,
+            chat_timestamps: self.chat_timestamps,
+            chat_size: match self.chat_size {
+                ChatSize::Small => "S",
+                ChatSize::Large => "L",
+                ChatSize::Medium => "M",
+            }
+            .to_string(),
+            auto_refresh: self.auto_refresh,
+            frame_debug: self.frame_debug,
+            oauth_token: self.oauth_token.clone(),
+            oauth_username: self.oauth_username.clone(),
+            oauth_display_name: self.oauth_display_name.clone(),
+            oauth_avatar_url: self.oauth_avatar_url.clone(),
+            oauth_client_id: self.oauth_client_id.clone(),
+        }
+    }
+
+    fn save_settings_now(&self) {
+        settings::save_settings(&self.persistent_settings());
+    }
+}
+
 impl eframe::App for LurkrApp {
     fn logic(&mut self, _ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // The previous frame has been presented by now, so any deferred
@@ -3445,34 +3932,14 @@ impl eframe::App for LurkrApp {
         }
     }
 
-    /// Persists session preferences to disk when the app exits so they are
-    /// restored on the next launch.
     fn on_exit(&mut self) {
-        let chat_size = match self.chat_size {
-            ChatSize::Small => "S",
-            ChatSize::Large => "L",
-            ChatSize::Medium => "M",
-        };
-        let settings = settings::PersistentSettings {
-            low_latency: self.low_latency,
-            default_quality: self.default_quality.clone(),
-            default_muted: self.default_muted,
-            chat_enabled: self.chat_enabled,
-            chat_badges: self.chat_badges,
-            chat_timestamps: self.chat_timestamps,
-            chat_size: chat_size.to_string(),
-            auto_refresh: self.auto_refresh,
-            frame_debug: self.frame_debug,
-            oauth_token: self.oauth_token.clone(),
-            oauth_username: self.oauth_username.clone(),
-            oauth_client_id: self.oauth_client_id.clone(),
-        };
-        settings::save_settings(&settings);
+        self.save_settings_now();
     }
 
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let started = Instant::now();
         self.images.poll(ui.ctx());
+        self.poll_auth_profile();
         self.poll_directory();
         self.poll_categories();
         self.poll_stats();
@@ -3493,12 +3960,16 @@ impl eframe::App for LurkrApp {
             self.draw_watch_view(ui);
         } else {
             self.draw_topbar(ui);
-            if !matches!(self.view, View::Watch(_) | View::Settings(_))
-                && self.suspended_watch.is_some()
-            {
+            // The miniplayer stays visible on Home/Category and on Settings,
+            // including Settings opened from Watch. It is hidden only while
+            // the full Watch view is showing. Back/Esc from Settings still
+            // restores the suspended watch to the full player.
+            if !matches!(self.view, View::Watch(_)) && self.suspended_watch.is_some() {
                 self.draw_miniplayer(ui);
             }
-            if self.sidebar_open {
+            let show_sidebar = self.sidebar_open
+                && !(self.theater && matches!(self.view, View::Watch(_)));
+            if show_sidebar {
                 let now = Instant::now();
                 let due = self
                     .sidebar_next_refresh
@@ -3522,9 +3993,25 @@ impl eframe::App for LurkrApp {
         if self.quality_menu_open {
             self.draw_quality_popup(ui.ctx());
         }
+        if self.account_menu_open {
+            self.draw_account_popup(ui.ctx());
+        }
         self.draw_toast(ui.ctx());
         self.draw_oauth_dialog(ui.ctx());
         self.process_send_queue();
+
+        // Debounced persistence for volume changes. on_exit writes it too,
+        // so closing before the deadline still keeps the latest level.
+        if let Some(deadline) = self.volume_save_at {
+            let now = Instant::now();
+            if now >= deadline {
+                self.volume_save_at = None;
+                self.save_settings_now();
+            } else {
+                ui.ctx()
+                    .request_repaint_after(deadline.saturating_duration_since(now));
+            }
+        }
 
         let delay = self.wake_delay_ms();
         ui.ctx()
@@ -3593,6 +4080,68 @@ struct LoginCode {
     username: String,
     token: String,
     client_id: String,
+}
+
+/// Twitch user fields returned by Helix `/users`.
+#[derive(Debug, Clone, Default)]
+struct TwitchUserProfile {
+    login: String,
+    display_name: String,
+    profile_image_url: String,
+}
+
+/// Looks up the authenticated user's login, display name and avatar via Helix
+/// `/users` (the same endpoint chatterino.com/client_login uses).
+fn fetch_twitch_user(
+    client: &reqwest::blocking::Client,
+    token: &str,
+    client_id: &str,
+) -> Option<TwitchUserProfile> {
+    #[derive(serde::Deserialize)]
+    struct UserEntry {
+        #[serde(default)]
+        login: String,
+        #[serde(default)]
+        display_name: String,
+        #[serde(default)]
+        profile_image_url: String,
+    }
+    #[derive(serde::Deserialize)]
+    struct UsersResponse {
+        #[serde(default)]
+        data: Vec<UserEntry>,
+    }
+    let token = token.trim();
+    let client_id = client_id.trim();
+    if token.is_empty() || client_id.is_empty() {
+        return None;
+    }
+    let resp = client
+        .get("https://api.twitch.tv/helix/users")
+        .header("Client-ID", client_id)
+        .bearer_auth(token)
+        .timeout(Duration::from_secs(8))
+        .send()
+        .ok()?;
+    if !resp.status().is_success() {
+        return None;
+    }
+    let body: UsersResponse = resp.json().ok()?;
+    let user = body.data.into_iter().next()?;
+    let login = user.login.trim().to_ascii_lowercase();
+    if login.is_empty() {
+        return None;
+    }
+    let display_name = if user.display_name.trim().is_empty() {
+        login.clone()
+    } else {
+        user.display_name.trim().to_string()
+    };
+    Some(TwitchUserProfile {
+        login,
+        display_name,
+        profile_image_url: user.profile_image_url.trim().to_string(),
+    })
 }
 
 fn parse_login_code(input: &str) -> LoginCode {
@@ -3688,11 +4237,15 @@ async fn info_loop(
 ) {
     loop {
         let result = twitch::fetch_channel_info(&client, &channel).await;
+        let delay = match &result {
+            Ok(info) if !info.live => OFFLINE_REFRESH,
+            _ => INFO_REFRESH,
+        };
         if tx.send(result).is_err() {
             break;
         }
         ctx.request_repaint();
-        tokio::time::sleep(INFO_REFRESH).await;
+        tokio::time::sleep(delay).await;
     }
 }
 
@@ -3806,6 +4359,7 @@ mod tests {
             chat: ChatView::new(),
             playback: None,
             playing,
+            offline: false,
             volume: 0.8,
             muted: false,
             qualities: Vec::new(),
@@ -3880,7 +4434,7 @@ mod tests {
     }
 
     #[test]
-    fn stage_order_follows_error_ad_paused_tuning_live() {
+    fn stage_order_follows_offline_error_ad_paused_tuning_live() {
         let mut watch = test_watch("playing", true);
         assert_eq!(stage::stage_of(&watch), stage::Stage::Live);
         watch.status = "connecting".to_string();
@@ -3891,6 +4445,26 @@ mod tests {
         assert_eq!(stage::stage_of(&watch), stage::Stage::AdBreak);
         watch.error = Some("boom".to_string());
         assert_eq!(stage::stage_of(&watch), stage::Stage::Error);
+        // Offline is the highest-precedence state: it hides stale errors and
+        // ad/paused states while the channel is off air.
+        watch.offline = true;
+        assert_eq!(stage::stage_of(&watch), stage::Stage::Offline);
+    }
+
+    #[test]
+    fn legacy_settings_default_to_full_volume() {
+        let legacy: settings::PersistentSettings =
+            serde_json::from_str(r#"{"chat_enabled":true}"#).unwrap();
+        assert!(legacy.chat_enabled);
+        assert_eq!(legacy.volume, 0.8);
+
+        let saved = settings::PersistentSettings {
+            volume: 0.35,
+            ..Default::default()
+        };
+        let roundtrip: settings::PersistentSettings =
+            serde_json::from_str(&serde_json::to_string(&saved).unwrap()).unwrap();
+        assert_eq!(roundtrip.volume, 0.35);
     }
 
     #[test]

@@ -461,7 +461,12 @@ mod imp {
                         .iter()
                         .map(|item| item.encode_utf16().chain(std::iter::once(0)).collect())
                         .collect(),
-                    selected: selected.min(items.len().saturating_sub(1)),
+                    // usize::MAX means "no item preselected" (plain menu).
+                    selected: if selected < items.len() {
+                        selected
+                    } else {
+                        usize::MAX
+                    },
                     width,
                     height: item_height,
                     font,

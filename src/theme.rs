@@ -596,6 +596,7 @@ pub enum Icon {
     Chat,
     Fullscreen,
     ExitFullscreen,
+    Theater,
     Refresh,
     Eye,
     ShieldCheck,
@@ -733,6 +734,15 @@ pub fn paint_icon(painter: &Painter, icon: Icon, rect: Rect, color: Color32, str
             poly(&[p(15.0, 4.0), p(15.0, 9.0), p(20.0, 9.0)]);
             poly(&[p(9.0, 20.0), p(9.0, 15.0), p(4.0, 15.0)]);
             poly(&[p(15.0, 20.0), p(15.0, 15.0), p(20.0, 15.0)]);
+        }
+        Icon::Theater => {
+            // Wide screen with a filled center band, distinct from the
+            // corner-bracket fullscreen glyph.
+            let outer = Rect::from_min_max(p(2.8, 5.0), p(21.2, 19.0));
+            painter.rect_filled(outer, CornerRadius::same(3), alpha(color, 28));
+            painter.rect_stroke(outer, CornerRadius::same(3), s, StrokeKind::Middle);
+            let inner = Rect::from_min_max(p(6.0, 8.4), p(18.0, 15.6));
+            painter.rect_filled(inner, CornerRadius::same(1), color);
         }
         Icon::Refresh => {
             let c = p(12.0, 12.0);

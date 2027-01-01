@@ -23,10 +23,11 @@ const QUALITY_OPTIONS: [(&str, &str); 6] = [
     ("160p", "160p"),
 ];
 
-const SHORTCUTS: [(&str, &str); 7] = [
+const SHORTCUTS: [(&str, &str); 8] = [
     ("SPACE", "Pause / resume playback"),
     ("L", "Jump to live edge"),
     ("C", "Toggle chat rail on/off"),
+    ("T", "Toggle theater mode (Watch)"),
     ("F", "Toggle fullscreen (Watch)"),
     ("ESC", "Exit fullscreen / go back / close popup"),
     ("↑ / ↓", "Move selection in quality popup"),
@@ -527,12 +528,15 @@ use std::fs;
 use std::path::PathBuf;
 
 /// Preferences that survive closing and reopening the app.
-#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PersistentSettings {
     pub low_latency: bool,
     pub default_quality: String,
     pub default_muted: bool,
+    /// Player volume (0.0..=1.0). Defaults to 0.8 for new and old files that
+    /// predate this field; 0.0 is a valid muted-slider level, not "unset".
+    pub volume: f32,
     pub chat_enabled: bool,
     pub chat_badges: bool,
     pub chat_timestamps: bool,
@@ -544,8 +548,34 @@ pub struct PersistentSettings {
     pub oauth_token: String,
     /// Twitch login that owns `oauth_token` (sent as IRC NICK).
     pub oauth_username: String,
+    /// Twitch display name shown next to the avatar in the topbar.
+    pub oauth_display_name: String,
+    /// Twitch profile image URL for the signed-in account.
+    pub oauth_avatar_url: String,
     /// Client ID that issued `oauth_token` (from the Chatterino login code).
     pub oauth_client_id: String,
+}
+
+impl Default for PersistentSettings {
+    fn default() -> Self {
+        Self {
+            low_latency: false,
+            default_quality: String::new(),
+            default_muted: false,
+            volume: 0.8,
+            chat_enabled: false,
+            chat_badges: false,
+            chat_timestamps: false,
+            chat_size: String::new(),
+            auto_refresh: false,
+            frame_debug: false,
+            oauth_token: String::new(),
+            oauth_username: String::new(),
+            oauth_display_name: String::new(),
+            oauth_avatar_url: String::new(),
+            oauth_client_id: String::new(),
+        }
+    }
 }
 
 fn settings_path() -> PathBuf {
@@ -558,10 +588,16 @@ fn settings_path() -> PathBuf {
 
 /// Loads persisted preferences, or defaults when no file exists yet.
 pub fn load_settings() -> PersistentSettings {
-    fs::read_to_string(settings_path())
+    let mut settings: PersistentSettings = fs::read_to_string(settings_path())
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    if settings.volume.is_finite() {
+        settings.volume = settings.volume.clamp(0.0, 1.0);
+    } else {
+        settings.volume = 0.8;
+    }
+    settings
 }
 
 /// Writes persisted preferences. Best-effort: a write failure is silently

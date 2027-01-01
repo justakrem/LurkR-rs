@@ -24,11 +24,24 @@ fn main() -> eframe::Result {
         unsafe { std::env::set_var("WGPU_BACKEND", "dx12") };
     }
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("LURKR // NATIVE")
+        .with_inner_size([1024.0, 600.0])
+        .with_min_inner_size([720.0, 440.0]);
+    // Window/taskbar icon from the LURKR logo (cropped to the purple mark).
+    if let Ok(image) =
+        image::load_from_memory(include_bytes!("../assets/lurkr-icon.png"))
+    {
+        let rgba = image.to_rgba8();
+        let (width, height) = rgba.dimensions();
+        viewport = viewport.with_icon(egui::IconData {
+            rgba: rgba.into_raw(),
+            width,
+            height,
+        });
+    }
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("LURKR // NATIVE")
-            .with_inner_size([1024.0, 600.0])
-            .with_min_inner_size([720.0, 440.0]),
+        viewport,
         centered: true,
         ..Default::default()
     };

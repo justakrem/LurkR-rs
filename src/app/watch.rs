@@ -324,7 +324,7 @@ pub fn draw_chat_rail(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
             // Right icon toggles: badges, timestamps, text size.
             let opt_size = 26.0;
             let opt_y = row_center - opt_size * 0.5;
-            let mut opt_x = content.right() - 14.0 - (opt_size * 4.0 + 4.0 * 3.0);
+            let mut opt_x = content.right() - 14.0 - (opt_size * 3.0 + 4.0 * 2.0);
 
             let badges = ui
                 .scope_builder(
@@ -371,47 +371,6 @@ pub fn draw_chat_rail(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch) {
             if text_size.clicked() {
                 watch.chat.size = watch.chat.size.next();
             }
-            opt_x += opt_size + 4.0;
-
-            // Login button (shown when no OAuth token is configured).
-            let has_token = !app.oauth_token.is_empty();
-            let login_rect = Rect::from_min_size(pos2(opt_x, opt_y), Vec2::splat(opt_size));
-            let login_resp = ui
-                .scope_builder(
-                    UiBuilder::new()
-                        .max_rect(login_rect)
-                        .layout(Layout::left_to_right(Align::Center))
-                        .id_salt("chat-opt-login"),
-                    |ui| {
-                        if has_token {
-                            theme::icon_button(
-                                ui,
-                                Icon::Check,
-                                opt_size,
-                                theme::ButtonKind::Ghost,
-                            )
-                        } else {
-                            theme::icon_button(
-                                ui,
-                                Icon::Alert,
-                                opt_size,
-                                theme::ButtonKind::Ghost,
-                            )
-                        }
-                    },
-                )
-                .inner;
-            let login_resp = if has_token {
-                tooltip_exact(login_resp, "OAuth token connected")
-            } else {
-                tooltip_exact(login_resp, "Login to send chat")
-            };
-            if login_resp.clicked() {
-                app.oauth_dialog_open = true;
-                app.oauth_error.clear();
-                app.ctx.request_repaint();
-            }
-
             // --- Footer (28 px) -------------------------------------------
             let footer_top = content.bottom() - 28.0;
             // The send composer lives inside the chat rail, above the footer,
@@ -1207,8 +1166,21 @@ pub(super) fn draw_pod_contents(
     } else {
         8.0
     };
+    // Theater is a windowed-only mode, so its button sits left of fullscreen
+    // in the windowed pod and is absent from the fullscreen HUD.
+    let theater_rect = if spec.fullscreen {
+        None
+    } else {
+        Some(Rect::from_min_size(
+            pos2(full_x - cluster_gap - 32.0, cy - 16.0),
+            vec2(32.0, 32.0),
+        ))
+    };
+    let live_right_anchor = theater_rect
+        .map(|rect| rect.left())
+        .unwrap_or(full_rect.left());
     let live_rect = Rect::from_min_size(
-        pos2(full_rect.left() - cluster_gap - live_w, cy - live_h * 0.5),
+        pos2(live_right_anchor - cluster_gap - live_w, cy - live_h * 0.5),
         vec2(live_w, live_h),
     );
 
@@ -1421,7 +1393,10 @@ pub(super) fn draw_pod_contents(
             )
             .inner;
         watch.volume = volume;
-        let _ = slider_resp;
+        if slider_resp.changed() {
+            app.volume = watch.volume.clamp(0.0, 1.0);
+            app.volume_save_at = Some(Instant::now() + Duration::from_millis(350));
+        }
     }
 
     // ---- Quality -----------------------------------------------------------
@@ -1625,6 +1600,85 @@ pub(super) fn draw_pod_contents(
         }
         if app.fullscreen {
             watch.hud_until = Some(Instant::now() + stage::HUD_TIMEOUT);
+        }
+    }
+
+    // ---- Theater (windowed only) -------------------------------------------
+    if let Some(tr) = theater_rect {
+        let (t_resp, t_t, t_pressed) = pod_hover(
+            ui,
+            ui.make_persistent_id((id_salt, "theater")),
+            tr,
+            true,
+        );
+        let active = app.theater;
+        {
+            let p = ui.painter();
+            let radius = CornerRadius::same(theme::R_SM);
+            if active {
+                let fill = if t_pressed {
+                    theme::mix(theme::PURPLE_SOFT, theme::PURPLE_SOFT_HI, 0.35)
+                } else {
+                    theme::mix(theme::PURPLE_SOFT, theme::PURPLE_SOFT_HI, t_t)
+                };
+                let border = theme::mix(theme::VIOLET, theme::FOCUS, t_t);
+                p.rect_filled(tr, radius, fill);
+                p.rect_stroke(
+                    tr,
+                    radius,
+                    Stroke::new(1.0, border),
+                    StrokeKind::Inside,
+                );
+            } else if t_pressed || t_t > 0.01 {
+                let fill = if t_pressed {
+                    theme::PURPLE_SOFT
+                } else {
+                    theme::alpha(theme::SURFACE2, (255.0 * t_t).round() as u8)
+                };
+                let border = if t_pressed {
+                    theme::VIOLET
+                } else {
+                    theme::alpha(theme::LINE3, (255.0 * t_t).round() as u8)
+                };
+                p.rect_filled(tr, radius, fill);
+                p.rect_stroke(
+                    tr,
+                    radius,
+                    Stroke::new(1.0, border),
+                    StrokeKind::Inside,
+                );
+            }
+            if t_resp.has_focus() {
+                paint_focus_ring(p, tr, theme::R_SM);
+            }
+            let fg = if active || t_pressed {
+                theme::TEXT_HI
+            } else {
+                theme::mix(theme::TEXT_MID, Color32::WHITE, t_t)
+            };
+            let icon_center = tr.center()
+                + if t_pressed {
+                    vec2(0.0, 1.0)
+                } else {
+                    Vec2::ZERO
+                };
+            theme::paint_icon(
+                p,
+                Icon::Theater,
+                Rect::from_center_size(icon_center, Vec2::splat(19.0)),
+                fg,
+                1.55,
+            );
+        }
+        let tip = if active {
+            "Exit theater mode (T)"
+        } else {
+            "Theater mode (T)"
+        };
+        let t_resp =
+            super::tooltip_below(t_resp.on_hover_cursor(CursorIcon::PointingHand), tip);
+        if t_resp.clicked() {
+            app.set_theater(!active);
         }
     }
 

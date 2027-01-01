@@ -14,12 +14,15 @@ pub enum Stage {
     Live,
     Tuning,
     Paused,
+    Offline,
     Error,
     AdBreak,
 }
 
 pub fn stage_of(watch: &Watch) -> Stage {
-    if watch.error.is_some() {
+    if watch.offline {
+        Stage::Offline
+    } else if watch.error.is_some() {
         Stage::Error
     } else if watch.ad.fallback {
         Stage::AdBreak
@@ -93,7 +96,7 @@ pub(super) fn ad_status(watch: &Watch) -> AdStatus {
             value_color: theme::AMBER,
             detail: "An ad was detected and is being blocked.",
         }
-    } else if matches!(stage, Stage::Tuning | Stage::Error) {
+    } else if matches!(stage, Stage::Tuning | Stage::Error | Stage::Offline) {
         AdStatus {
             icon: Icon::ShieldOff,
             color: theme::TEXT_LO,
@@ -236,7 +239,7 @@ pub(super) fn draw_fullscreen(app: &mut LurkrApp, ui: &mut Ui, watch: &mut Watch
             let spec = PodSpec::fullscreen(screen.width());
             watch::draw_pod_contents(app, ui, watch, bottom_bar, Stage::Paused, &spec, "fs-paused");
         }
-        Stage::Tuning | Stage::Error | Stage::AdBreak => {
+        Stage::Tuning | Stage::Offline | Stage::Error | Stage::AdBreak => {
             app.set_cursor_hidden(false);
             painter.rect_filled(screen, CornerRadius::ZERO, theme::SLATE);
             watch::sync_surface(app, &ctx, screen, stage);
@@ -355,6 +358,7 @@ pub(super) fn draw_slate(
     match stage {
         Stage::Tuning => draw_tuning_slate(ui, rect, watch, compact, &p),
         Stage::Paused => draw_paused_slate(ui, rect, watch, compact, fullscreen, &p),
+        Stage::Offline => draw_offline_slate(ui, rect, watch, compact, fullscreen, &p),
         Stage::Error => draw_error_slate(ui, rect, watch, compact, fullscreen, &p),
         Stage::AdBreak => draw_ad_break_slate(ui, rect, watch, compact, &p),
         Stage::Live => {}
@@ -637,7 +641,179 @@ fn draw_error_slate(
     }
 }
 
-/// D. Ad break — broadcast test card (midroll animated, fallback static).
+/// Offline - channel is not live. Chat keeps running underneath while the
+/// player shows a calm slate and checks again without leaving the page.
+fn draw_offline_slate(
+    ui: &mut Ui,
+    rect: Rect,
+    watch: &mut Watch,
+    compact: bool,
+    _fullscreen: bool,
+    p: &Painter,
+) {
+    let cx = rect.center().x;
+    let max_w = (rect.width() - 48.0).max(80.0);
+    let body_w = (rect.width() - 64.0).clamp(180.0, if compact { 360.0 } else { 440.0 });
+    let channel = watch.channel.trim().trim_start_matches('#');
+    let eyebrow_text = if channel.is_empty() {
+        "CHANNEL OFFLINE".to_string()
+    } else {
+        format!("CHANNEL OFFLINE // #{}", channel.to_uppercase())
+    };
+    let eb = theme::single_galley(
+        p,
+        &eyebrow_text,
+        theme::font_silks(10.0),
+        theme::TEXT_MID,
+        (max_w - 14.0).max(40.0),
+    );
+    let eb_w = 6.0 + 8.0 + eb.size().x;
+    let eb_h = eb.size().y.max(10.0);
+
+    let headline = format!("{} is offline.", display_name(watch));
+    let hg = theme::single_galley(
+        p,
+        &headline,
+        theme::font_vt(if compact { 26.0 } else { 32.0 }),
+        theme::TEXT_HI,
+        max_w,
+    );
+
+    let chat_on = watch.chat_task.is_some();
+    let body = if chat_on {
+        "Chat stays connected. Playback starts automatically when they go live."
+    } else {
+        "Playback starts automatically when they go live."
+    };
+    let bg = centered_wrap(
+        p,
+        body,
+        theme::font_vt(if compact { 17.0 } else { 20.0 }),
+        theme::TEXT_MID,
+        body_w,
+        if compact { 2 } else { 3 },
+        if compact { 20.0 } else { 24.0 },
+    );
+
+    let meta_font = theme::font_silks(9.0);
+    let meta = [
+        ("AUTO-START ON GO LIVE", theme::PURPLE_TEXT_HI),
+        if chat_on {
+            ("CHAT STAYS CONNECTED", theme::MINT)
+        } else {
+            ("CHAT OFF", theme::TEXT_LO)
+        },
+    ];
+    let meta_ws = [
+        theme::text_width(p, meta[0].0, meta_font.clone()),
+        theme::text_width(p, meta[1].0, meta_font.clone()),
+    ];
+    let meta_w = meta_ws[0] + 12.0 + 3.0 + 12.0 + meta_ws[1];
+    let meta_h = 12.0;
+
+    let badge = if compact { 48.0 } else { 64.0 };
+    let button_h = if compact { 34.0 } else { 38.0 };
+    let primary_w = if compact { 116.0 } else { 126.0 };
+    let ghost_w = if compact { 124.0 } else { 134.0 };
+    let total = eb_h
+        + 8.0
+        + badge
+        + 10.0
+        + hg.size().y
+        + 6.0
+        + bg.size().y
+        + 12.0
+        + meta_h
+        + 14.0
+        + button_h;
+    let mut y = rect.center().y - total * 0.5;
+
+    // Eyebrow: semantic dot + channel offline label.
+    let eb_x = cx - eb_w * 0.5;
+    p.circle_filled(pos2(eb_x + 3.0, y + eb_h * 0.5), 3.0, theme::PURPLE_TEXT_HI);
+    p.galley(
+        pos2(eb_x + 14.0, y + (eb_h - eb.size().y) * 0.5),
+        eb.clone(),
+        theme::TEXT_MID,
+    );
+    y += eb_h + 8.0;
+
+    // Quiet antenna badge, matching the error slate's geometry.
+    let badge_rect = Rect::from_min_size(pos2(cx - badge * 0.5, y), Vec2::splat(badge));
+    p.rect_filled(badge_rect, CornerRadius::same(theme::R_CARD), theme::SURFACE1);
+    p.rect_stroke(
+        badge_rect,
+        CornerRadius::same(theme::R_CARD),
+        Stroke::new(1.0, theme::LINE3),
+        StrokeKind::Inside,
+    );
+    theme::paint_icon(
+        p,
+        Icon::Antenna,
+        Rect::from_center_size(badge_rect.center(), Vec2::splat(badge * 0.6)),
+        theme::TEXT_MID,
+        1.65,
+    );
+    y += badge + 10.0;
+
+    p.galley(pos2(cx - hg.size().x * 0.5, y), hg.clone(), theme::TEXT_HI);
+    y += hg.size().y + 6.0;
+    p.galley(pos2(cx, y), bg.clone(), theme::TEXT_MID);
+    y += bg.size().y + 12.0;
+
+    // Meta row: auto-start promise and chat state.
+    let my = y + meta_h * 0.5;
+    let mut mx = cx - meta_w * 0.5;
+    let m0 = p.layout_no_wrap(meta[0].0.to_string(), meta_font.clone(), meta[0].1);
+    p.galley(pos2(mx, my - m0.size().y * 0.5), m0, meta[0].1);
+    mx += meta_ws[0] + 12.0 + 1.5;
+    p.circle_filled(pos2(mx, my), 1.5, theme::LINE3);
+    mx += 1.5 + 12.0;
+    let m1 = p.layout_no_wrap(meta[1].0.to_string(), meta_font, meta[1].1);
+    p.galley(pos2(mx, my - m1.size().y * 0.5), m1, meta[1].1);
+    y += meta_h + 14.0;
+
+    // CHECK AGAIN restarts playback (and the HLS resolve); BACK closes.
+    let total_w = primary_w + 10.0 + ghost_w;
+    let bx = cx - total_w * 0.5;
+    let retry_rect = Rect::from_min_size(pos2(bx, y), vec2(primary_w, button_h));
+    let retry = slate_button(
+        ui,
+        retry_rect,
+        theme::Btn::primary("CHECK AGAIN")
+            .height(button_h)
+            .min_width(primary_w)
+            .pad_x(12.0),
+    );
+    let retry = tooltip_exact(
+        retry.on_hover_cursor(CursorIcon::PointingHand),
+        "Check the stream again now",
+    );
+    if retry.clicked() {
+        watch.req_retry = true;
+    }
+    let home_rect = Rect::from_min_size(
+        pos2(bx + primary_w + 10.0, y),
+        vec2(ghost_w, button_h),
+    );
+    let back = slate_button(
+        ui,
+        home_rect,
+        theme::Btn::ghost("BACK TO HOME")
+            .height(button_h)
+            .min_width(ghost_w)
+            .pad_x(12.0),
+    );
+    let back = tooltip_exact(
+        back.on_hover_cursor(CursorIcon::PointingHand),
+        "Close player and return to Home",
+    );
+    if back.clicked() {
+        watch.req_close = true;
+    }
+}
+
+/// D. Ad break - broadcast test card (midroll animated, fallback static).
 fn draw_ad_break_slate(ui: &Ui, rect: Rect, watch: &Watch, compact: bool, p: &Painter) {
     let cx = rect.center().x;
     let midroll = watch.ad.midroll;
